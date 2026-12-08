@@ -15,6 +15,7 @@ import type { DemoDetail, DemoMeta, DetectedPlatformRoot, Settings } from '@shar
 import { parseDemo, cleanPlayerName } from './parser'
 import { getMockDetail, getMockLibrary } from './mock'
 import { updateSettings } from './settings'
+import { locateCs2Install } from './live'
 import {
   extractVoice as asrExtract,
   pruneVoicesCache,
@@ -1812,20 +1813,22 @@ export function createLibraryService(
       if (appData) await addCandidate('5eplay', '5E 对战平台 (Client)', join(appData, '5EClient', 'demo'))
       if (localAppData) await addCandidate('5eplay', '5E 对战平台 (Local)', join(localAppData, '5EClient', 'demo'))
 
-      // 3. Steam CS2 录像目录
+      // 3. Steam CS2 录像目录，以及平台直接下载 .dem 时使用的目录
       const settings = await getSettings()
-      if (settings.cs2?.installPath) {
-        await addCandidate('steam', 'CS2 官方录像 (demos)', join(settings.cs2.installPath, 'game', 'csgo', 'demos'))
-        await addCandidate('steam', 'CS2 官方录像 (replays)', join(settings.cs2.installPath, 'game', 'csgo', 'replays'))
-      }
+      const preferred = settings.cs2?.installPath
+      const located = await locateCs2Install(preferred)
       const commonSteamPaths = [
+        preferred,
+        located,
         'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive',
         'D:\\Steam\\steamapps\\common\\Counter-Strike Global Offensive',
         'E:\\Steam\\steamapps\\common\\Counter-Strike Global Offensive'
       ]
       for (const sp of commonSteamPaths) {
+        if (!sp) continue
         await addCandidate('steam', 'CS2 官方录像 (demos)', join(sp, 'game', 'csgo', 'demos'))
         await addCandidate('steam', 'CS2 官方录像 (replays)', join(sp, 'game', 'csgo', 'replays'))
+        await addCandidate('other', 'r0.cs2demos', join(sp, 'csgo', 'r0.cs2demos'))
       }
 
       return results

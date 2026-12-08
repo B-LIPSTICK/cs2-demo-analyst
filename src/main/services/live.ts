@@ -3,14 +3,13 @@
  */
 import { execFile, spawn } from 'node:child_process'
 import { promises as fs } from 'node:fs'
-import { createHash } from 'node:crypto'
-import { dirname, join, parse, resolve } from 'node:path'
+import { basename, dirname, join, parse, resolve } from 'node:path'
 import { shell } from 'electron'
 import type { HudMode, LaunchResult, LiveStatus, MuteHudMode, SteamSafetyReport } from '@shared/types'
 import { extractVoiceIndexCached } from './voiceIndex'
 import { buildVjsResource, buildVoiceDataJs, buildVpk } from './vpk'
 import { demoInjector } from './injector'
-import { copyDemoForPlay, repairStagedDemo } from './demoSeal'
+import { DemoPlaybackDataError, stageDemoCopy } from './demoSeal'
 import { VConsoleClient } from './vconsole'
 import {
   cleanupStagedDemo,
@@ -299,24 +298,9 @@ export class LiveService {
     const install = installPath ?? this.installPath ?? (await locateCs2Install(this.installPath))
     if (!install) return null
     const destDir = join(install, 'game', 'csgo')
-    try {
-      await fs.access(destDir)
-      const hash = createHash('sha1').update(demoPath).digest('hex').slice(0, 10)
-      const name = `dsh-${hash}.dem`
-      const dest = join(destDir, name)
-      try {
-        await fs.access(dest)
-        // 上一版程序可能复制过一个尾被截断的 demo 过来，就地补好。
-        await repairStagedDemo(dest)
-      } catch {
-        await copyDemoForPlay(demoPath, dest)
-      }
-      // 复制/复用后登记清单，供会话退出或启动时清理。
-      await this.registerStagedDemoSafe(dest, demoPath, install)
-      return name
-    } catch {
-      return null
-    }
+    const dest = await stageDemoCopy(demoPath, destDir)
+    await this.registerStagedDemoSafe(dest, demoPath, install)
+    return basename(dest)
   }
 
   /**
@@ -328,24 +312,10 @@ export class LiveService {
     const install = installPath ?? this.installPath ?? (await locateCs2Install(this.installPath))
     if (!install) return null
     const dir = join(parse(install).root, 'dsh-demo')
-    try {
-      await fs.mkdir(dir, { recursive: true })
-      const hash = createHash('sha1').update(demoPath).digest('hex').slice(0, 10)
-      const name = `dsh-${hash}.dem`
-      const dest = join(dir, name)
-      try {
-        await fs.access(dest)
-        // 上一版程序可能复制过一个尾被截断的 demo 过来，就地补好。
-        await repairStagedDemo(dest)
-      } catch {
-        await copyDemoForPlay(demoPath, dest)
-      }
-      // 复制/复用后登记清单，供会话退出或启动时清理。
-      await this.registerStagedDemoSafe(dest, demoPath, install)
-      return dest
-    } catch {
-      return null
-    }
+    await fs.mkdir(dir, { recursive: true })
+    const dest = await stageDemoCopy(demoPath, dir)
+    await this.registerStagedDemoSafe(dest, demoPath, install)
+    return dest
   }
 
   /** 登记暂存 demo；清单失败只记日志，不影响播放。 */
@@ -510,7 +480,12 @@ export class LiveService {
       if (running) {
         if (this.status.vconsoleConnected) {
           const install = await locateCs2Install(installPath ?? this.installPath)
-          const name = install ? await this.stageDemoForPlay(demoPath, install) : null
+          let name: string | null
+          try {
+            name = install ? await this.stageDemoForPlay(demoPath, install) : null
+          } catch (err) {
+            return demoLaunchFailure('无法准备录像', err)
+          }
           if (name && install) {
             const stagedPath = join(install, 'game', 'csgo', name)
             // CS2 已在运行：同样登记会话清理，退出后删除本次暂存副本。
@@ -544,11 +519,15 @@ export class LiveService {
       const install = await locateCs2Install(installPath)
       if (install) {
         const exe = join(install, 'game', 'bin', 'win64', 'cs2.exe')
+        let attemptedHud = false
+        let writtenCfg: string | undefined
+        let phase = '无法访问 CS2 程序'
         try {
           await fs.access(exe)
 
           // 2.1 直连跳转模式 (toolsMode)：原生分辨率 + -tools -noassetbrowser，VConsole 远程控制
           if (toolsMode && !hudEnabled) {
+            phase = '无法准备录像'
             await demoInjector.cleanAll(install).catch(() => {})
             const name = await this.stageDemoForPlay(demoPath, install)
             if (!name) {
@@ -563,14 +542,8 @@ export class LiveService {
             this.pendingTvVoiceIndices = opts?.tvVoiceIndices ?? null
 
             const args: string[] = ['-tools', '-noassetbrowser', '-novid', ...extra]
-            const child = spawn(exe, args, {
-              cwd: dirname(exe),
-              detached: true,
-              stdio: 'ignore',
-              windowsHide: false
-            })
-            child.on('error', () => {})
-            child.unref()
+            phase = 'CS2 启动失败'
+            await startReplayProcess(exe, args)
 
             // 针对 -tools 引擎自动写入的 steam_appid.txt 及时防守清理
             setTimeout(() => {
@@ -583,6 +556,7 @@ export class LiveService {
           }
 
           // 2.2 普通原生模式 / inject HUD：+exec dsh-play.cfg 秒播
+          phase = '无法准备录像'
           const staged = await this.stageDemoForPlayNoSpace(demoPath, install)
           if (!staged) {
             return {
@@ -604,13 +578,15 @@ export class LiveService {
           }
           if (hudMode === 'inject') {
             // 唯一 HUD 路径：部署 VPK + gameinfo.gi SearchPath
+            phase = '语音 HUD 准备失败'
+            attemptedHud = true
             const err = await this.prepareVoiceHud(
               demoPath,
               install,
               opts?.tvVoiceIndices,
               muteHudMode
             )
-            if (err) return { ok: false, url: '', error: err }
+            if (err) throw new Error(err)
           }
           // 写播放 cfg（完美平台同款原生机制；退出后自动清理）
           const cfgFile = join(install, 'game', 'csgo', 'cfg', 'dsh-play.cfg')
@@ -627,7 +603,9 @@ export class LiveService {
             cfgLines.push(`demo_gototick ${startTick}`)
             cfgLines.push(`bind "F8" "demo_gototick ${startTick}"`)
           }
+          phase = '无法写入播放配置'
           await fs.writeFile(cfgFile, cfgLines.join('\n') + '\n', 'utf-8')
+          writtenCfg = cfgFile
 
           const tickArgs = startTick ? ['+demo_gototick', String(startTick)] : []
 
@@ -646,38 +624,25 @@ export class LiveService {
             ...extra
           ]
 
-          const child = spawn(exe, playArgs, {
-            cwd: dirname(exe),
-            detached: true,
-            stdio: 'ignore',
-            windowsHide: false
-          })
-          child.on('error', () => {})
-          child.unref()
+          phase = 'CS2 启动失败'
+          await startReplayProcess(exe, playArgs)
           this.scheduleSessionCleanup(install, [staged], hudMode === 'inject')
           return { ok: true, url: '', direct: true, exe, demoFile: staged }
         } catch (err) {
-          if (hudMode !== 'off') {
-            const detail = err instanceof Error ? err.message : String(err)
-            return {
-              ok: false,
-              url: '',
-              error: `语音 HUD 启动失败：${detail}。Inject 可能已部分部署，请在 设置 → Steam 安全自检 执行“一键清理”。`
-            }
+          this.pendingPlayDemo = null
+          this.pendingStartTick = null
+          this.pendingTvVoiceIndices = null
+          if (writtenCfg) await fs.unlink(writtenCfg).catch(() => {})
+          const failed = demoLaunchFailure(phase, err)
+          if (attemptedHud) {
+            this.scheduleSessionCleanup(install, [], true)
+            failed.error += '。如有 HUD 残留，请先在设置的 Steam 安全自检中检查。'
           }
-          /* 原生模式回退 steam:// */
+          return failed
         }
       }
 
-      // 无法直启时的回退（steam:// URL）
-      const fallbackTools = toolsMode ? '-tools -noassetbrowser ' : ''
-      const url = `steam://run/730//${fallbackTools}-novid%20${encodeURIComponent(extra.join(' '))}`
-      try {
-        await shell.openExternal(url)
-        return { ok: true, url }
-      } catch (err) {
-        return { ok: false, url, error: err instanceof Error ? err.message : String(err) }
-      }
+      return { ok: false, url: '', error: '未找到 CS2 安装，录像未启动。请在设置中确认 CS2 安装路径。' }
     }
 
     // ③ 无 Demo 时直接启动 CS2（设置页测试启动）
@@ -833,6 +798,21 @@ export class LiveService {
 }
 
 // ─── 工具 ──────────────────────────────────────────────────────────────────
+
+function demoLaunchFailure(phase: string, error: unknown): LaunchResult {
+  const detail = error instanceof Error ? error.message : String(error)
+  return { ok: false, url: '', error: error instanceof DemoPlaybackDataError ? detail : `${phase}：${detail}` }
+}
+
+/** A launched process is not proof that CS2 has loaded the demo. */
+async function startReplayProcess(exe: string, args: string[]): Promise<void> {
+  const child = spawn(exe, args, { cwd: dirname(exe), detached: true, stdio: 'ignore', windowsHide: false })
+  await new Promise<void>((done, fail) => {
+    child.once('spawn', done)
+    child.on('error', fail)
+  })
+  child.unref()
+}
 
 function runCmd(cmd: string, args: string[]): Promise<string> {
   return new Promise((resolve) => {

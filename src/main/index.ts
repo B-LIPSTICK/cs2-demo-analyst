@@ -12,6 +12,7 @@ import { getSettings, updateSettings } from './services/settings'
 
 // 固定应用名，保证开发与打包后 userData 一致（%APPDATA%\CS2 Demo Analyst）
 app.setName('CS2 Demo Analyst')
+const smokeTest = process.env['ELECTRON_SMOKE'] === '1'
 
 /** 读取指定目录下 package.json 的版本号；失败返回 null */
 function readPackageVersion(root: string): string | null {
@@ -274,7 +275,7 @@ function registerIpc(): void {
   )
   ipcMain.handle('live:installGsi', () => Promise.resolve(null))
   ipcMain.handle('live:locateInstall', () => live.locateInstall())
-  ipcMain.handle('live:steamSafety', () => live.getSteamSafety())
+  ipcMain.handle('live:steamSafety', () => smokeTest ? null : live.getSteamSafety())
   ipcMain.handle('live:restoreCleanFiles', () => live.restoreCleanFiles())
 
   // Overlay 悬浮层
@@ -534,16 +535,17 @@ if (!gotLock) {
   app.whenReady().then(() => {
     registerIpc()
     createWindow()
-    // 启动 8s 后自动检查更新（避开启动高峰；尊重用户设置，离线/被墙静默）
-    setTimeout(() => void autoCheckForUpdate(), 8000)
-    // 顺便清掉上一轮一键更新留下的临时目录
-    void pruneOldUpdateDirs()
-    void library.init()
+    // Smoke testing verifies the desktop window without touching a real game or library.
+    if (!smokeTest) {
+      setTimeout(() => void autoCheckForUpdate(), 8000)
+      void pruneOldUpdateDirs()
+      void library.init()
+    }
     void getSettings().then((s) => {
       live.setInstallPath(s.cs2.installPath)
-      live.start()
+      if (!smokeTest) live.start()
       // 启动时自动检查并清理历史遗留未签名文件（steam_appid.txt 等），确保 VAC 纯净
-      if (s.cs2.installPath) {
+      if (!smokeTest && s.cs2.installPath) {
         void isCs2Running().then((running) => {
           if (!running) void live.restoreCleanFiles().catch(() => {})
         })
@@ -641,9 +643,9 @@ if (!gotLock) {
     })
 
     // 冒烟模式：加载完成后退出（用于无头验证）
-    if (process.env['ELECTRON_SMOKE'] === '1') {
+    if (smokeTest) {
       mainWindow?.webContents.on('did-finish-load', () => {
-        console.log('[smoke] renderer loaded OK')
+        console.log(`[smoke] renderer loaded OK; version=${getDisplayVersion()}`)
         setTimeout(() => app.exit(0), 500)
       })
       mainWindow?.webContents.on('did-fail-load', (_e, code, desc) => {

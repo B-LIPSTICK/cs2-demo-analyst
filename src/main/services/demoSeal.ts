@@ -18,11 +18,13 @@
  * 只在播放用的暂存副本上做。
  *
  * 结构（实测，字节级确认）：
- *   头 16B: "PBDEMS2\0" + int32LE fileinfo 帧偏移 + int32LE spawnGroups 帧偏移 + int32LE -255
+ *   头 16B: "PBDEMS2\0" + int32LE fileinfo 帧偏移 + int32LE spawnGroups 帧偏移
  *   帧:     varU32 cmd + varU32 tick + varU32 size + payload
  *   尾部:   DEM_Packet(7) → DEM_Stop(0) → spawnGroups(79) → DEM_FileInfo(2)
  */
 import { promises as fs } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { join, resolve } from 'node:path'
 
 const HEADER_SIZE = 16
 const FILEINFO_OFFSET_POS = 8
@@ -31,7 +33,13 @@ const MAGIC = 'PBDEMS2\u0000'
 
 const DEM_STOP = 0
 const DEM_FILEINFO = 2
+const DEM_PACKET = 7
+const DEM_FULL_PACKET = 13
+const DEM_COMPRESSED = 64
 const DEM_SPAWNGROUPS = 79
+const FRAME_HEADER_MAX = 15 // Three uint32 varints, each at most five bytes.
+
+export class DemoPlaybackDataError extends Error {}
 
 interface FrameRef {
   cmd: number
@@ -47,6 +55,7 @@ function readVarU32(buf: Buffer, start: number, limit: number): { value: number;
   let pos = start
   while (pos < limit && shift <= 28) {
     const byte = buf[pos++]
+    if (shift === 28 && byte > 0x0f) return null
     value += (byte & 0x7f) * 2 ** shift
     if ((byte & 0x80) === 0) return { value: value >>> 0, next: pos }
     shift += 7
@@ -65,6 +74,7 @@ function writeVarU32(out: number[], value: number): void {
 }
 
 function readFrameAt(buf: Buffer, start: number, limit: number): FrameRef | null {
+  if (start < 0 || start >= limit) return null
   const cmd = readVarU32(buf, start, limit)
   if (!cmd) return null
   const tick = readVarU32(buf, cmd.next, limit)
@@ -80,17 +90,26 @@ function readFrameAt(buf: Buffer, start: number, limit: number): FrameRef | null
   }
 }
 
-/** 判断一个 demo 是否是「尾部被截断」的坏文件。只看头部，O(1)。 */
+function hasDemoHeader(buf: Buffer): boolean {
+  return buf.length >= HEADER_SIZE && buf.subarray(0, 8).toString('latin1') === MAGIC
+}
+
+function hasFileInfoFrame(bytes: Buffer, offset: number, size: number): boolean {
+  const frame = readFrameAt(bytes, 0, bytes.length)
+  return Boolean(frame && (frame.cmd & ~DEM_COMPRESSED) === DEM_FILEINFO &&
+    frame.size > 0 && offset + frame.end <= size)
+}
+
+/** 只看文件头定位 FileInfo，再确认对应帧及其长度。 */
 export function isTruncatedDemo(buf: Buffer): boolean {
-  if (buf.length < HEADER_SIZE + 8) return false
-  if (buf.subarray(0, 8).toString('latin1') !== MAGIC) return false
+  if (!hasDemoHeader(buf)) return false
   const fileInfoOffset = buf.readInt32LE(FILEINFO_OFFSET_POS)
-  // 正常文件里 fileinfo 帧一定在文件内；指向文件外就是被截断了。
-  return fileInfoOffset <= 0 || fileInfoOffset > buf.length
+  return fileInfoOffset < HEADER_SIZE || fileInfoOffset >= buf.length ||
+    !hasFileInfoFrame(buf.subarray(fileInfoOffset, fileInfoOffset + FRAME_HEADER_MAX), fileInfoOffset, buf.length)
 }
 
 /**
- * 尝试封口。成功返回修好的 Buffer，失败返回 null（调用方原样复制即可）。
+ * 尝试封口。没有可用于封口的完整播放帧则返回 null。
  * 处理「截断点在 spawn groups 帧内」与「截断点在播放数据里、DEM_Stop 丢失」两种。
  */
 export function sealTruncatedDemo(buf: Buffer): Buffer | null {
@@ -111,7 +130,10 @@ export function sealTruncatedDemo(buf: Buffer): Buffer | null {
     const frame = readFrameAt(buf, pos, size)
     if (!frame) break
     if (frame.end > size) break
-    last = frame
+    const cmd = frame.cmd & ~DEM_COMPRESSED
+    // Don't append a second footer to old metadata when the header offset is wrong.
+    if (cmd === DEM_STOP || cmd === DEM_PACKET || cmd === DEM_FULL_PACKET) last = frame
+    if (cmd === DEM_STOP) break
     pos = frame.end
   }
   if (!last) return null
@@ -119,7 +141,7 @@ export function sealTruncatedDemo(buf: Buffer): Buffer | null {
   // 也可能还是 DEM_Packet（截断发生在播放数据里，DEM_Stop 整块丢失）。
   // 后一种情况下整场比赛的帧都完整，只是缺收尾，补一条 DEM_Stop 即可——
   // 实测 CS2 认这种文件，能从加载条进游戏。
-  return buildSealed(buf, last.end, last.tick, last.cmd !== DEM_STOP)
+  return buildSealed(buf, last.end, last.tick, (last.cmd & ~DEM_COMPRESSED) !== DEM_STOP)
 }
 
 function buildSealed(
@@ -129,16 +151,20 @@ function buildSealed(
   needStop: boolean
 ): Buffer | null {
   // keepEnd 之前必须帧帧完整、首尾相接；needStop 为假时还要求它前面那帧是 DEM_Stop。
+  if (tick >= 0xffffffff) return null
   let cursor = HEADER_SIZE
   let prev: FrameRef | null = null
+  let hasPlaybackPacket = false
   while (cursor < keepEnd) {
     const frame = readFrameAt(buf, cursor, buf.length)
     if (!frame || frame.end > keepEnd) return null
+    const cmd = frame.cmd & ~DEM_COMPRESSED
+    if ((cmd === DEM_PACKET || cmd === DEM_FULL_PACKET) && frame.size > 0) hasPlaybackPacket = true
     prev = frame
     cursor = frame.end
   }
-  if (cursor !== keepEnd) return null
-  if (!needStop && (!prev || prev.cmd !== DEM_STOP)) return null
+  if (cursor !== keepEnd || !hasPlaybackPacket) return null
+  if (!needStop && (!prev || (prev.cmd & ~DEM_COMPRESSED) !== DEM_STOP)) return null
 
   const chunks: Buffer[] = [buf.subarray(0, keepEnd)]
 
@@ -190,22 +216,23 @@ function buildSealed(
   return out
 }
 
-/** 只看头部 16 字节，判断是不是坏文件。避免为了判断而把 200MB 读进内存。 */
+/** 常态只读文件头和 FileInfo 帧头，不把整份录像载入内存。 */
 async function looksTruncated(path: string): Promise<boolean> {
-  let fh
+  const fh = await fs.open(path, 'r')
   try {
-    fh = await fs.open(path, 'r')
     const head = Buffer.alloc(HEADER_SIZE)
     const { bytesRead } = await fh.read(head, 0, HEADER_SIZE, 0)
-    if (bytesRead < HEADER_SIZE) return false
-    if (head.subarray(0, 8).toString('latin1') !== MAGIC) return false
+    if (bytesRead !== HEADER_SIZE || !hasDemoHeader(head)) {
+      throw new DemoPlaybackDataError('录像格式无效或下载未完成，请确认文件后重新下载。')
+    }
     const fileInfoOffset = head.readInt32LE(FILEINFO_OFFSET_POS)
     const { size } = await fh.stat()
-    return fileInfoOffset <= 0 || fileInfoOffset > size
-  } catch {
-    return false
+    if (fileInfoOffset < HEADER_SIZE || fileInfoOffset >= size) return true
+    const probe = Buffer.alloc(FRAME_HEADER_MAX)
+    const footer = await fh.read(probe, 0, Math.min(probe.length, size - fileInfoOffset), fileInfoOffset)
+    return !hasFileInfoFrame(probe.subarray(0, footer.bytesRead), fileInfoOffset, size)
   } finally {
-    await fh?.close().catch(() => {})
+    await fh.close()
   }
 }
 
@@ -221,19 +248,40 @@ export async function copyDemoForPlay(src: string, dest: string): Promise<boolea
   }
   const buf = await fs.readFile(src)
   const sealed = sealTruncatedDemo(buf)
-  await fs.writeFile(dest, sealed ?? buf)
-  return sealed !== null
+  if (!sealed) {
+    throw new DemoPlaybackDataError('录像不完整，没有可用的完整播放帧来修复结尾。请重新下载后再试。')
+  }
+  await fs.writeFile(dest, sealed)
+  return true
 }
 
-/**
- * 检查已存在的暂存副本是否本身就是坏文件（上一版程序复制过去的），
- * 是则就地封口。返回 true 表示做了修复。
- */
-export async function repairStagedDemo(path: string): Promise<boolean> {
-  if (!(await looksTruncated(path))) return false
-  const buf = await fs.readFile(path)
-  const sealed = sealTruncatedDemo(buf)
-  if (!sealed) return false
-  await fs.writeFile(path, sealed)
-  return true
+/** Filename changes with a new source revision; publish the copy only after it is ready. */
+export async function stageDemoCopy(source: string, directory: string): Promise<string> {
+  const fingerprint = async () => {
+    const stat = await fs.stat(source)
+    if (!stat.isFile()) throw new DemoPlaybackDataError('找不到可播放的录像文件。')
+    return `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`
+  }
+  const stamp = await fingerprint()
+  const key = createHash('sha1').update(`${resolve(source)}\0${stamp}`).digest('hex').slice(0, 10)
+  const destination = join(directory, `dsh-${key}.dem`)
+  if (resolve(source).toLowerCase() === resolve(destination).toLowerCase()) {
+    throw new DemoPlaybackDataError('不能把原始录像用作播放暂存文件。')
+  }
+  const cached = await fs.lstat(destination).catch(() => null)
+  if (cached && !cached.isFile()) throw new DemoPlaybackDataError('播放暂存位置不是普通文件。')
+  if (cached && !(await looksTruncated(destination).catch(() => true)) && await fingerprint() === stamp) {
+    return destination
+  }
+  const temp = `${destination}.${randomUUID()}.tmp`
+  try {
+    await copyDemoForPlay(source, temp)
+    if ((await fingerprint()) !== stamp) {
+      throw new DemoPlaybackDataError('录像文件仍在写入，请等下载完成后再播放。')
+    }
+    await fs.rename(temp, destination)
+    return destination
+  } finally {
+    await fs.unlink(temp).catch(() => {})
+  }
 }

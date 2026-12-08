@@ -1,5 +1,18 @@
 # progress.md — 会话日志
 
+## 2026-12-08：v1.0.8 录像播放修复
+
+- 分开报告 CS2 找不到、进程启动失败和已发起播放；播放失败不再回退成只打开 Steam 游戏并误报成功。
+- 同一源路径被覆盖或重下后按文件版本重新生成播放暂存；补查 FileInfo 帧边界，能修复的录像只补齐播放副本，无法修复则提示重新下载。
+- 合入自定义 Steam 库下 `r0.cs2demos` 自动探测。离线回归入口：`node scripts/test-demo-playback.cjs`。保留现有 `+exec` 播放和游戏内语音 HUD 资源。
+- 类型检查、构建、候选程序包启动及 v1.0.7 原包回滚已验证；本次获准推送 `frontend-apple` 源码，不创建 Release。
+
+## 2026-11-25：自动检测 r0.cs2demos
+
+- `.dem` 和 `.zip` 原本都能入库；漏的是 CS2 安装根目录下的 `csgo/r0.cs2demos`。用户给出的目录中核实存在两份 `.dem`。
+- 目录探测复用现有 CS2 安装定位，兼容自定义 Steam 库，保留原有候选目录；用户点击「自动检测目录」后走原有的添加、扫描流程。
+- `npm run typecheck`、`npm run build` 和 `git diff --check` 通过。未改游戏目录、未启动 CS2、未重打包或发布。验收：在新构建中自动检测后，资料库应出现这两份 `.dem`。
+
 ## 本轮三十五（三线并行核验交接文档 + 修复 gameinfo.gi 永久 LF 化 bug）✅
 
 - **方式**：用 Agent Teams 起 3 个 verifier（verifier-code / verifier-cs2 / verifier-docs）并行只读核验 `docs/HANDOFF-2026-10-27.md`，Lead 汇总。全程未启动 CS2、未改游戏文件、未跑 build。
