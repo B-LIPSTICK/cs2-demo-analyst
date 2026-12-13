@@ -1,24 +1,4 @@
-/** 地图代号 → 界面展示名。仅收录常用竞技图，未知值原样返回。 */
-const MAP_DISPLAY_NAMES: Record<string, string> = {
-  de_dust2: 'Dust II',
-  dust2: 'Dust II',
-  de_mirage: 'Mirage',
-  mirage: 'Mirage',
-  de_inferno: 'Inferno',
-  inferno: 'Inferno',
-  de_anubis: 'Anubis',
-  anubis: 'Anubis',
-  de_nuke: 'Nuke',
-  nuke: 'Nuke',
-  de_ancient: 'Ancient',
-  ancient: 'Ancient',
-  de_train: 'Train',
-  train: 'Train',
-  de_vertigo: 'Vertigo',
-  vertigo: 'Vertigo',
-  de_overpass: 'Overpass',
-  overpass: 'Overpass'
-}
+import { MAPS, mapId } from '@shared/maps'
 
 /**
  * 把 demo 中的地图代号格式化为展示名。
@@ -27,6 +7,6 @@ const MAP_DISPLAY_NAMES: Record<string, string> = {
  */
 export function formatMapName(raw?: string | null): string {
   if (!raw) return ''
-  const key = raw.trim().toLowerCase()
-  return MAP_DISPLAY_NAMES[key] ?? raw
+  const id = mapId(raw)
+  return id ? MAPS[id][0] : raw
 }

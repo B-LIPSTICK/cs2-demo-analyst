@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Btn, CustomSelect, IcPlus, IcSend, IcSpark, IcStop, Panel, Tag, useToast } from '@/components/ui'
-import { useTKey } from '@/i18n'
+import { Btn, CustomSelect, IcChevronRight, IcFileText, IcPlus, IcSend, IcSpark, IcStop, Panel, Tag, useToast } from '@/components/ui'
+import { useT } from '@/i18n'
 import { formatMapName } from '@/utils/format'
-import { computeVoiceMask } from './DemoDetailPage'
+import { playOrJumpDemo } from '@/utils/playback'
+import { buildMatchReportHtml } from '@shared/matchReport'
 import type { AiChatSession, DemoDetail, DemoMeta, RoundInfo } from '@shared/types'
 
 interface Msg {
@@ -151,7 +152,7 @@ function newSession(demoId: string, mapName: string | undefined, chatLabel: stri
 
 
 export function AiPage({ onGoSettings }: { onGoSettings: () => void }) {
-  const t = useTKey()
+  const { t, tf, lang } = useT()
   const toast = useToast()
   const [demos, setDemos] = useState<DemoMeta[]>([])
   const [selectedId, setSelectedId] = useState('')
@@ -205,6 +206,22 @@ export function AiPage({ onGoSettings }: { onGoSettings: () => void }) {
         setSessions([s])
         setCurrentId(s.id)
       })
+    // 实时同步新导入/扫描的录像与新保存的 API Key（页面常驻不卸载，必须订阅事件）
+    const offLib = window.api.onEvent('library:updated', (e) => {
+      setDemos(e.demos)
+      setSelectedId((prev) => {
+        if (prev && e.demos.some((d) => d.id === prev)) return prev
+        const withVoice = e.demos.find((d) => d.hasVoice === true || d.hasVoice == null)
+        return (withVoice ?? e.demos[0])?.id ?? ''
+      })
+    })
+    const offSettings = window.api.onEvent('settings:changed', (e) => {
+      if (e.settings) setHasKey(Boolean(e.settings.ai?.apiKey))
+    })
+    return () => {
+      offLib()
+      offSettings()
+    }
   }, [])
 
   // 选中 demo → 拉详情（R# → tick 映射），并同步当前会话 demoId
@@ -225,8 +242,12 @@ export function AiPage({ onGoSettings }: { onGoSettings: () => void }) {
         if (alive) setDetail(null)
       })
     setSessions((ss) => ss.map((s) => (s.id === currentId ? { ...s, demoId: selectedId } : s)))
+    const offDetail = window.api.onEvent('library:detail', (e) => {
+      if (alive && e.id === selectedId) setDetail(e.detail)
+    })
     return () => {
       alive = false
+      offDetail()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId])
@@ -345,45 +366,42 @@ export function AiPage({ onGoSettings }: { onGoSettings: () => void }) {
   // 只有当前会话仍是请求发起方时才显示流式光标，切换会话后不串流
   const askingCurrent = asking && activeRequestRef.current?.sessionId === currentId
 
+  const latestAiSummary = useMemo(() => {
+    const msgs = current?.messages ?? []
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === 'assistant' && msgs[i].text.trim()) return msgs[i].text.trim()
+    }
+    return ''
+  }, [current])
+
+  const exportReportWithAi = async () => {
+    if (!detail) return
+    const bookmarks = await window.api.bookmarks.list(detail.meta.id).catch(() => [])
+    const html = buildMatchReportHtml({
+      detail,
+      bookmarks,
+      aiSummary: latestAiSummary,
+      lang
+    })
+    const base = (detail.meta.mapName ?? 'demo').replace(/[^A-Za-z0-9_-]+/g, '_')
+    const res = await window.api.app.saveTextFile({
+      defaultName: `${base}_ai_report.html`,
+      content: html,
+      filters: [{ name: 'HTML Report (*.html)', extensions: ['html'] }],
+      openAfterSave: true
+    })
+    if (res.ok) toast.push(t('export.reportSuccess'))
+    else if (!res.canceled && res.error) toast.push(tf('export.reportFailed', { msg: res.error }), 'err')
+  }
+
   const jump = async (tick: number) => {
-    const targetTick = Math.max(0, Math.round(tick))
-    const jumped = await window.api.live.jumpTick(targetTick).catch(() => false)
-    if (jumped) {
-      toast.push(t('common.jumpDirectSuccess').replace('{tick}', String(targetTick)))
-      return
-    }
-    const cmd = `demo_gototick ${targetTick}`
-    try {
-      await navigator.clipboard.writeText(cmd)
-    } catch {
-      /* ignore */
-    }
-    const status = await window.api.live.getStatus().catch(() => null)
-    if (status?.cs2Running) {
-      toast.push(t('common.jumpCopiedRunning').replace('{cmd}', cmd))
-      return
-    }
-    if (detail?.meta.path) {
-      const s = await window.api.settings.get()
-      const hudMode = s.cs2?.hudMode ?? 'inject'
-      if (hudMode !== 'off') toast.push(t('detail.voiceHudPreparing'))
-      // 与详情页一致：按静音名单计算 GOTV 语音位掩码，保证各入口启动行为统一
-      const voiceIndices = computeVoiceMask(
-        detail.meta.players ?? [],
-        new Set(s.overlay?.mutedPlayers ?? [])
-      )
-      const r = await window.api.live.launch({
-        playDemoPath: detail.meta.path,
-        hudMode,
-        startTick: targetTick,
-        tvVoiceIndices: { low: voiceIndices.low, high: voiceIndices.high }
-      })
-      if (r.ok) {
-        toast.push(t('common.jumpLaunched').replace('{tick}', String(targetTick)))
-        return
-      }
-    }
-    toast.push(t('common.jumpCopied').replace('{cmd}', cmd))
+    await playOrJumpDemo({
+      demoId: detail?.meta.id ?? selectedId ?? undefined,
+      demoPath: detail?.meta.path,
+      tick: Math.max(0, Math.round(tick)),
+      toast,
+      t
+    })
   }
 
   const ask = async (q: string) => {
@@ -510,9 +528,20 @@ export function AiPage({ onGoSettings }: { onGoSettings: () => void }) {
                 {sampleDemo.hasVoice ? t('ai.voiceYes') : t('ai.voiceNo')}
               </Tag>
             )}
+            {detail && latestAiSummary && (
+              <Btn
+                variant="ghost"
+                size="sm"
+                onClick={exportReportWithAi}
+                title={t('export.aiReportTip')}
+              >
+                <IcFileText size={13} />
+                {t('export.aiReportBtn')}
+              </Btn>
+            )}
             {!hasKey && (
               <Btn variant="ghost" size="sm" onClick={onGoSettings}>
-                {t('ai.configureKey')} →
+                {t('ai.configureKey')} <IcChevronRight size={12} />
               </Btn>
             )}
           </div>
@@ -526,7 +555,10 @@ export function AiPage({ onGoSettings }: { onGoSettings: () => void }) {
               <span className="ai-empty-mark" aria-hidden="true">
                 <IcSpark size={22} />
               </span>
-              <h2 className="ai-empty-title">{t('ai.emptyTitle')}</h2>
+              <h2 className="ai-empty-title">
+                {t('ai.emptyTitle')}
+                {sampleDemo?.mapName && <span className="ai-context-map"> · {formatMapName(sampleDemo.mapName)}</span>}
+              </h2>
               <p className="ai-empty-sub">{t('ai.emptySub')}</p>
             </div>
             <div className="ai-prompt-grid">
@@ -540,21 +572,19 @@ export function AiPage({ onGoSettings }: { onGoSettings: () => void }) {
                     onClick={() => ask(question)}
                     aria-label={question}
                   >
-                    <div className="ai-prompt-card-head">
-                      <span className="ai-prompt-card-title">{t(card.titleKey as never)}</span>
-                      <span className="ai-prompt-card-arrow" aria-hidden="true">
-                        →
-                      </span>
-                    </div>
-                    <div className="ai-prompt-card-desc">{t(card.descKey as never)}</div>
-                    <div className="ai-prompt-card-q">{question}</div>
+                    <span className="ai-prompt-card-title">{t(card.titleKey as never)}</span>
+                    <span className="ai-prompt-content">
+                      <span className="ai-prompt-card-q">{question}</span>
+                      <span className="ai-prompt-card-desc">{t(card.descKey as never)}</span>
+                    </span>
+                    <span className="ai-prompt-card-arrow" aria-hidden="true"><IcChevronRight size={15} /></span>
                   </button>
                 )
               })}
             </div>
             {!hasKey && (
               <button type="button" className="ai-key-hint" onClick={onGoSettings}>
-                {t('ai.keyHint')} <span aria-hidden="true">→</span>
+                {t('ai.keyHint')} <IcChevronRight size={13} />
               </button>
             )}
           </div>
@@ -595,6 +625,7 @@ export function AiPage({ onGoSettings }: { onGoSettings: () => void }) {
           <input
             className="input grow"
             placeholder={t('ai.placeholder')}
+            aria-label={t('ai.placeholder')}
             value={input}
             disabled={asking}
             onChange={(e) => setInput(e.target.value)}

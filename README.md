@@ -8,7 +8,8 @@
 *语音转写 · 游戏内语音显示 · 精准直跳 · 官方双轨回合走势图 · AI 智能复盘*
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2B-blue?logo=windows)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases)
-[![Version](https://img.shields.io/badge/version-v1.0.7-007aff)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/tag/v1.0.7)
+[![稳定版](https://img.shields.io/badge/stable-v1.0.7-007aff)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/latest)
+[![Beta](https://img.shields.io/badge/beta-v1.1.0--beta.1-cc7400)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/tag/v1.1.0-beta.1)
 [![Electron](https://img.shields.io/badge/Electron-43.4-47848F?logo=electron)](https://www.electronjs.org/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react)](https://react.dev/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -25,10 +26,14 @@
 
 ### 下载与运行
 
-前往 [Releases 页面](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases) 获取最新发布包：
+日常使用请下载[最新稳定版](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/latest)。想试用玻璃录像库、书签和离线报告，可以手动下载 [v1.1.0 Beta 1](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/tag/v1.1.0-beta.1)。应用内更新只检查正式版。
 
-- **绿色便携版（推荐）**：
-  下载 `CS2-Demo-Analyst-1.0.7-win64-portable.zip`，解压至任意无特殊符号的英文文件夹，双击 `CS2 Demo Analyst.exe` 即可使用，无需安装、开箱即用。
+| Windows x64 测试版 | 使用方式 |
+| --- | --- |
+| [便携包 ZIP](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.1/CS2-Demo-Analyst-1.1.0-beta.1-win64-portable.zip) | 完整解压到新目录，运行 `CS2 Demo Analyst.exe`。 |
+| [安装程序 EXE](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.1/CS2-Demo-Analyst-1.1.0-beta.1-setup.exe) | 按向导安装。和便携包二选一。 |
+
+**试用前**请退出应用并备份 `%APPDATA%\CS2 Demo Analyst`。两个版本共用这个目录，回退时可能需要重新填写 API 密钥。测试版未做代码签名，下载后可对照 [SHA256SUMS.txt](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.1/SHA256SUMS.txt) 校验。
 
 > **前提**：Valve 官方匹配下载的 demo 不带语音数据，这类文件无法显示说话者——数据不在文件里。带语音的是 FACEIT、5E、完美世界等第三方平台的 demo。
 
@@ -50,8 +55,9 @@
 *像素级还原 CS:GO / CS2 官方双轨走势图（存活人数槽、5种终局标志、换边比分），联动可直跳击杀流与选手高阶战绩榜（Rating、ADR、KAST、首杀率）。*
 
 ### 2. 录像资料库与多平台智能管理
-![录像资料库](docs/screenshots/1.0-library.png)
-*智能识别完美世界对战平台、5E 对战平台与 Steam 官方录像，本地极速扫描解析，支持按对局日期、地图与收藏状态筛选。*
+![v1.1.0 Beta 1 录像库，使用示例对局](docs/screenshots/v1.1.0-beta.1/library.png)
+
+Beta 支持列表和网格视图，可按语音、收藏、目录筛选，或直接搜索地图、队伍和文件名。[空库时的导入提示](docs/screenshots/v1.1.0-beta.1/empty.png)靠左显示，已有录像时保持正常布局。
 
 ### 3. 游戏内原声语音转写与逐行直跳
 ![语音转写](docs/screenshots/1.0-transcript.png)
@@ -83,7 +89,7 @@
 - **仿原生队员开麦指示**：
   - 回放时在游戏画面左下角实时呈现当前开麦说话的队员；
   - 官方小圆角方形头像 + 阵营色名字（color-T / color-CT）+ 平滑呼吸发光动效；
-  - 基于 Valve 原生 Panorama 引擎静态 VPK（`dsh_voice_override.vpk`）挂载，**无外部注入、不读写游戏内存，安全纯净零封号风险**。
+  - 语音 HUD 使用 Panorama 资源，仅用于录像回放。可在设置中关闭。
 
 ### 4. 国内零门槛 AI 大模型智能复盘 (AI Post-Mortem)
 - **国内直连、免梯畅享**：
@@ -92,13 +98,9 @@
   - AI 战术回答中包含的所有局数（如 `R2`）与时间点（如 `[02:15]`）均**支持点击直接下发游戏内跳转**；
   - 自动集成 OpenCC 与简体中文 Prompt 约束，转写与复盘文本纯正规范。
 
-### 5. 极简苹果风设计系统 (Apple HUD Aesthetic)
-- **日夜双主题无缝切换**：
-  - **日间模式**：纯白细腻实体卡片、微透灰边框与高对比度文字，柔和微投影；
-  - **夜间模式**：近黑毛玻璃基底、冷白细线边框与极光渐变氛围；
-- **全矢量图标体系**：
-  - 告别系统粗糙卡通 Emoji，统一换装全套定制度细线 SVG 矢量图标（雷达扫描、拆包钳、刻度线）；
-  - 重构 Secondary 实体轻质卡片按钮规范，触觉反馈精致高级。
+### 5. 窗口背景与透明度（Beta）
+
+点击右上角的[背景按钮](docs/screenshots/v1.1.0-beta.1/backgrounds.png)，可以调节玻璃透明度，切换透明玻璃、纯色或本地图片。新配置默认显示双人组。双人组和棱镜随包提供，核子危机和办公室需要本机的 CS2 地图资源。
 
 ### 6. 平台生态智能兼容
 - **自动探测平台目录**：一键智能识别并扫描 Steam 官方、完美世界对战平台、5E 对战平台等常用 Demo 存储路径；
@@ -107,12 +109,10 @@
 
 ---
 
-## 隐私与安全性保障
+## 数据与兼容性
 
-- **纯本地私有化**：所有 Demo 录像、击杀数据与转写文本均保存在您的本地电脑上，不会上传至任何不受控的第三方服务器；
-- **安全不封号声明**：
-  - 游戏内录像跳转通过 CS2 原生控制台通信机制（标准命令行及 netcon / rcon）；
-  - 语音 HUD 使用 Valve 原生合规的 Panorama 覆盖机制（VPK 搜索路径优先级），**绝不使用任何 DLL 注入、代码劫持或内存读写**，完全符合 VAC 安全规范。
+- 录像在本地解析。使用云端转写或远程 AI 服务会向所选服务商发送音频或复盘内容。分享报告前请检查其中的玩家信息、语音和备注。
+- 启用游戏内语音 HUD 后，回放会临时修改游戏资源配置。若异常退出，请在设置中执行 Steam 安全自检。本项目与 Valve 无隶属关系，无法保证每次游戏更新后的兼容性。
 
 ---
 
@@ -122,17 +122,18 @@
 
 ```bash
 # 1. 克隆代码仓库
-git clone https://github.com/B-LIPSTICK/cs2-demo-analyst.git
+git clone --branch v1.1.0-beta.1 https://github.com/B-LIPSTICK/cs2-demo-analyst.git
 cd cs2-demo-analyst
 
-# 2. 安装依赖
-npm install
+# 2. 安装锁定的依赖（本版使用 Node.js 24 验证）
+npm ci
 
 # 3. 启动开发模式
 npm run dev
 
-# 4. 代码类型检查
+# 4. 代码类型检查与单元测试
 npm run typecheck
+npm test
 
 # 5. 打包生产资源与便携绿色版
 npm run build

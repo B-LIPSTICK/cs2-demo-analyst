@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Btn, CustomSelect, IcFolder, IcMicOff, IcPlus, IcRadar, IcRefresh, Led, Panel, SectionHead, Tag, Toggle, useFloatingPosition, useToast } from '@/components/ui'
+import { Btn, CustomSelect, IcDownload, IcFolder, IcMicOff, IcPlus, IcRadar, IcRefresh, IcShieldCheck, Led, Panel, SectionHead, Tag, Toggle, useFloatingPosition, useToast } from '@/components/ui'
 import { useT, type Lang } from '@/i18n'
 import type { Settings, SteamSafetyReport } from '@shared/types'
 import { formatRootLabel } from './LibraryPage'
@@ -432,7 +432,15 @@ function ModelCombobox({
   )
 }
 
-export function SettingsPage({ settings, version }: { settings: Settings; version?: string }) {
+export function SettingsPage({
+  settings,
+  version,
+  onOpenOnboarding
+}: {
+  settings: Settings
+  version?: string
+  onOpenOnboarding?: () => void
+}) {
   const t = useT()
   const toast = useToast()
   const [draft, setDraft] = useState<Settings>(settings)
@@ -458,6 +466,15 @@ export function SettingsPage({ settings, version }: { settings: Settings; versio
   const [showInjectConfirm, setShowInjectConfirm] = useState(false)
   const [updateChecking, setUpdateChecking] = useState(false)
   const [updateMsg, setUpdateMsg] = useState<{ text: string; ok: boolean } | null>(null)
+  const [keyEncrypted, setKeyEncrypted] = useState(false)
+  const [exportingDiag, setExportingDiag] = useState(false)
+
+  useEffect(() => {
+    window.api.settings
+      .encryptionStatus()
+      .then((r) => setKeyEncrypted(Boolean(r?.active)))
+      .catch(() => {})
+  }, [])
 
   // 外部 settings 变化：仅在非编辑、无待保存/在途请求时同步 draft，
   // 避免自己保存后的 settings:changed 覆盖正在输入的内容。
@@ -782,7 +799,10 @@ export function SettingsPage({ settings, version }: { settings: Settings; versio
   const addRoot = async () => {
     const roots = await window.api.library.addRoot()
     if (roots && roots.length) {
-      set({ libraryRoots: [...new Set([...draftRef.current.libraryRoots, ...roots])] })
+      // library.addRoot 已在主进程持久化 libraryRoots 并完成扫描；只同步本地草稿，避免触发第二次全盘重扫
+      const next = { ...draftRef.current, libraryRoots: roots }
+      settingsRef.current = next
+      applyDraft(next)
     }
   }
 
@@ -790,13 +810,30 @@ export function SettingsPage({ settings, version }: { settings: Settings; versio
     try {
       const res = await window.api.library.autoAddPlatformRoots()
       if (res.added.length > 0) {
-        set({ libraryRoots: res.roots })
+        // autoAddPlatformRoots 已持久化并扫描；只同步本地草稿，避免重复扫描
+        const next = { ...draftRef.current, libraryRoots: res.roots }
+        settingsRef.current = next
+        applyDraft(next)
         toast.push(t.tf('library.autoDetectDone', { n: res.added.length }))
       } else {
         toast.push(t.t('library.autoDetectNone'))
       }
     } catch {
       toast.push(t.t('common.error'), 'err')
+    }
+  }
+
+  const exportDiagnostics = async () => {
+    setExportingDiag(true)
+    try {
+      const res = await window.api.app.exportDiagnostics()
+      if (res.ok) {
+        toast.push(t.t('settings.diagnosticsDone'))
+      } else if (!res.canceled && res.error) {
+        toast.push(t.tf('export.failedToast', { msg: res.error }), 'err')
+      }
+    } finally {
+      setExportingDiag(false)
     }
   }
 
@@ -813,9 +850,7 @@ export function SettingsPage({ settings, version }: { settings: Settings; versio
   const launchCs2 = async () => {
     // 主进程从 settings.json 读取安装路径/启动项，先确保防抖中的输入已经保存。
     if (!(await waitForPendingSave())) return
-    const r = await window.api.live.launch({
-      toolsMode: (draftRef.current.cs2.playMode ?? 'native') === 'tools'
-    })
+    const r = await window.api.live.launch({})
     if (r.ok) toast.push(t.t('settings.cs2Launched'))
     else toast.push(r.error ?? t.t('common.error'), 'warn')
   }
@@ -850,7 +885,7 @@ export function SettingsPage({ settings, version }: { settings: Settings; versio
   const muteHudMode = draft.overlay?.muteHudMode ?? 'badge'
 
   return (
-    <div className="page settings-page" ref={pageRef} style={{ width: '100%', maxWidth: 960, margin: '0 auto' }}>
+    <div className="page settings-page" ref={pageRef}>
       <div className="page-head">
         <div>
           <div className="title">
@@ -859,7 +894,7 @@ export function SettingsPage({ settings, version }: { settings: Settings; versio
         </div>
       </div>
 
-      <SectionHead idx={1}>{t.t('settings.general')}</SectionHead>
+      <SectionHead>{t.t('settings.general')}</SectionHead>
       <Panel>
         <div className="set-row">
           <div className="info">
@@ -896,7 +931,7 @@ export function SettingsPage({ settings, version }: { settings: Settings; versio
         </div>
       </Panel>
 
-      <SectionHead idx={2}>{t.t('settings.library')}</SectionHead>
+      <SectionHead>{t.t('settings.library')}</SectionHead>
       <Panel>
         <div className="set-row">
           <div className="info">
@@ -943,7 +978,7 @@ export function SettingsPage({ settings, version }: { settings: Settings; versio
         )}
       </Panel>
 
-      <SectionHead idx={3}>{t.t('settings.asr')}</SectionHead>
+      <SectionHead>{t.t('settings.asr')}</SectionHead>
       <Panel>
         <div className="set-row">
           <div className="info">
@@ -1062,7 +1097,7 @@ export function SettingsPage({ settings, version }: { settings: Settings; versio
         )}
       </Panel>
 
-      <SectionHead idx={4}>{t.t('settings.ai')}</SectionHead>
+      <SectionHead>{t.t('settings.ai')}</SectionHead>
       <Panel>
         <div className="set-row">
           <div className="info">
@@ -1137,7 +1172,15 @@ export function SettingsPage({ settings, version }: { settings: Settings; versio
 
         <div className="set-row">
           <div className="info">
-            <div className="t">{t.t('settings.aiApiKey')}</div>
+            <div className="t" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span>{t.t('settings.aiApiKey')}</span>
+              {keyEncrypted && (
+                <Tag tone="voice">
+                  <IcShieldCheck size={11} />
+                  {t.t('settings.keyEncrypted')}
+                </Tag>
+              )}
+            </div>
             <div className="d">
               {currentAiProvider.key === 'siliconflow'
                 ? t.t('settings.aiKeyHintSiliconFlow')
@@ -1197,30 +1240,8 @@ export function SettingsPage({ settings, version }: { settings: Settings; versio
         </div>
       </Panel>
 
-      <SectionHead idx={5}>{t.t('settings.cs2')}</SectionHead>
+      <SectionHead>{t.t('settings.cs2')}</SectionHead>
       <Panel>
-        {/* Demo 播放模式 */}
-        <div className="set-row">
-          <div className="info">
-            <div className="t">{t.t('settings.cs2PlayMode')}</div>
-            <div className="d">{t.t('settings.cs2PlayModeHint')}</div>
-          </div>
-          <div className="seg">
-            <span
-              className={`seg-item ${(draft.cs2.playMode ?? 'native') === 'native' ? 'on' : ''}`}
-              onClick={() => setCs2({ playMode: 'native' })}
-            >
-              {t.t('settings.cs2PlayModeNative')}
-            </span>
-            <span
-              className={`seg-item ${(draft.cs2.playMode ?? 'native') === 'tools' ? 'on' : ''}`}
-              onClick={() => setCs2({ playMode: 'tools' })}
-            >
-              {t.t('settings.cs2PlayModeTools')}
-            </span>
-          </div>
-        </div>
-
         <div className="set-row">
           <div className="info">
             <div className="t">{t.t('settings.cs2Path')}</div>
@@ -1520,7 +1541,7 @@ export function SettingsPage({ settings, version }: { settings: Settings; versio
         </div>
       </Panel>
 
-      <SectionHead idx={6}>{t.t('settings.engines')}</SectionHead>
+      <SectionHead>{t.t('settings.engines')}</SectionHead>
       <Panel>
         <div className="set-row">
           <div className="info">
@@ -1604,8 +1625,25 @@ export function SettingsPage({ settings, version }: { settings: Settings; versio
         })}
       </Panel>
 
-      <SectionHead idx={7}>{t.t('settings.about')}</SectionHead>
+      <SectionHead>{t.t('settings.about')}</SectionHead>
       <Panel className="settings-about">
+        <div className="set-row">
+          <div className="info">
+            <div className="t">{t.t('settings.diagnosticsTitle')}</div>
+            <div className="d">{t.t('settings.diagnosticsDesc')}</div>
+          </div>
+          <div className="flex" style={{ gap: 8, flexWrap: 'wrap' }}>
+            {onOpenOnboarding && (
+              <Btn variant="ghost" size="sm" onClick={onOpenOnboarding}>
+                {t.t('settings.setupGuideBtn')}
+              </Btn>
+            )}
+            <Btn variant="secondary" size="sm" onClick={exportDiagnostics} disabled={exportingDiag}>
+              <IcDownload size={13} />
+              {t.t('settings.diagnosticsBtn')}
+            </Btn>
+          </div>
+        </div>
         <div className="panel-bd">
           <div className="muted" style={{ fontSize: 12, lineHeight: 1.7 }}>
             {t.t('settings.aboutText')}
@@ -1617,7 +1655,7 @@ export function SettingsPage({ settings, version }: { settings: Settings; versio
         </div>
       </Panel>
 
-      <SectionHead idx={8}>{t.t('update.sectionTitle')}</SectionHead>
+      <SectionHead>{t.t('update.sectionTitle')}</SectionHead>
       <Panel>
         <div className="set-row">
           <div className="info">

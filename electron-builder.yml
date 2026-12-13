@@ -4,10 +4,16 @@ directories:
   buildResources: build
   output: dist
 files:
-  - out/**
+  # 仅分发 Electron 三个运行目录，排除 out 根部调试脚本和类型检查缓存。
+  - out/main/**
+  - out/preload/**
+  - out/renderer/**
   - package.json
   - build/icon-256.png
 extraResources:
+  # 图标由 Vite 打入渲染脚本，随安装版和便携版保留原始版权声明。
+  - from: node_modules/lucide-react/LICENSE
+    to: licenses/lucide-react.txt
   # 游戏内语音 HUD 产物：
   #  - 静态 VPK：显式 inject fallback
   #  - addon/：非侵入式 addon HUD（编译后的 .vxml_c/.vcss_c/.vjs_c）

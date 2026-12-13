@@ -23,8 +23,6 @@
  *   尾部:   DEM_Packet(7) → DEM_Stop(0) → spawnGroups(79) → DEM_FileInfo(2)
  */
 import { promises as fs } from 'node:fs'
-import { createHash, randomUUID } from 'node:crypto'
-import { join, resolve } from 'node:path'
 
 const HEADER_SIZE = 16
 const FILEINFO_OFFSET_POS = 8
@@ -217,7 +215,7 @@ function buildSealed(
 }
 
 /** 常态只读文件头和 FileInfo 帧头，不把整份录像载入内存。 */
-async function looksTruncated(path: string): Promise<boolean> {
+export async function looksTruncated(path: string): Promise<boolean> {
   const fh = await fs.open(path, 'r')
   try {
     const head = Buffer.alloc(HEADER_SIZE)
@@ -253,35 +251,4 @@ export async function copyDemoForPlay(src: string, dest: string): Promise<boolea
   }
   await fs.writeFile(dest, sealed)
   return true
-}
-
-/** Filename changes with a new source revision; publish the copy only after it is ready. */
-export async function stageDemoCopy(source: string, directory: string): Promise<string> {
-  const fingerprint = async () => {
-    const stat = await fs.stat(source)
-    if (!stat.isFile()) throw new DemoPlaybackDataError('找不到可播放的录像文件。')
-    return `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`
-  }
-  const stamp = await fingerprint()
-  const key = createHash('sha1').update(`${resolve(source)}\0${stamp}`).digest('hex').slice(0, 10)
-  const destination = join(directory, `dsh-${key}.dem`)
-  if (resolve(source).toLowerCase() === resolve(destination).toLowerCase()) {
-    throw new DemoPlaybackDataError('不能把原始录像用作播放暂存文件。')
-  }
-  const cached = await fs.lstat(destination).catch(() => null)
-  if (cached && !cached.isFile()) throw new DemoPlaybackDataError('播放暂存位置不是普通文件。')
-  if (cached && !(await looksTruncated(destination).catch(() => true)) && await fingerprint() === stamp) {
-    return destination
-  }
-  const temp = `${destination}.${randomUUID()}.tmp`
-  try {
-    await copyDemoForPlay(source, temp)
-    if ((await fingerprint()) !== stamp) {
-      throw new DemoPlaybackDataError('录像文件仍在写入，请等下载完成后再播放。')
-    }
-    await fs.rename(temp, destination)
-    return destination
-  } finally {
-    await fs.unlink(temp).catch(() => {})
-  }
 }

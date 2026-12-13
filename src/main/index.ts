@@ -1,17 +1,32 @@
 /**
  * 主进程入口：窗口、IPC 装配、冒烟模式。
  */
-import { app, BrowserWindow, dialog, ipcMain, net, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, net, protocol, shell } from 'electron'
 import { readFileSync } from 'node:fs'
-import { stat } from 'node:fs/promises'
+import { stat, writeFile } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
-import type { HudMode, MuteHudMode, Settings, UpdateCheckResult } from '@shared/types'
+import { CLEAR_WINDOW_BACKGROUND, createAppearanceController, supportsWindowAlpha } from './services/appearance'
+import type {
+  BookmarkTag,
+  ExportFileResult,
+  HudMode,
+  MuteHudMode,
+  Settings,
+  UpdateCheckResult
+} from '@shared/types'
+import { BRAND, releasePageUrl } from '@shared/brand'
+import { hasStableUpdate } from '@shared/updateVersion'
+import { bookmarkStore } from './services/bookmarks'
+import { buildDiagnosticBundle, recordDiagnosticLog } from './services/diagnostics'
 import { createLibraryService } from './services/library'
+import { createMapPreviewReader } from './services/mapPreview'
+import { isSecretEncryptionActive } from './services/secretStore'
 import { getSettings, updateSettings } from './services/settings'
 
 // 固定应用名，保证开发与打包后 userData 一致（%APPDATA%\CS2 Demo Analyst）
 app.setName('CS2 Demo Analyst')
+protocol.registerSchemesAsPrivileged([{ scheme: 'cs2-map', privileges: { standard: true, secure: true } }])
 const smokeTest = process.env['ELECTRON_SMOKE'] === '1'
 
 /** 读取指定目录下 package.json 的版本号；失败返回 null */
@@ -35,13 +50,25 @@ function getDisplayVersion(): string {
 
 let mainWindow: BrowserWindow | null = null
 let settingsSetSeq = 0
+const appearance = createAppearanceController(() => mainWindow)
 const library = createLibraryService(() => mainWindow, getSettings)
-import { LiveService, isCs2Running } from './services/live'
+import { computeVoiceMask } from '../shared/voiceMask'
+import { LiveService } from './services/live'
 const live = new LiveService({
   status: (s) => mainWindow?.webContents.send('live:status', { status: s }),
   consoleLine: (channel, text) =>
     mainWindow?.webContents.send('live:console', { channel, text })
 })
+const mapPreviews = createMapPreviewReader(() => live.locateInstall())
+
+// 仅提供本机客户端内置预览，参数不接受路径，也不重定向到网络。
+async function serveMapPreview(request: Request): Promise<Response> {
+  const image = request.method === 'GET' ? await mapPreviews.readUrl(request.url) : null
+  if (!image) return new Response(null, { status: 404 })
+  return new Response(image, {
+    headers: { 'Content-Type': 'image/png', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }
+  })
+}
 import { AiService } from './services/ai'
 import { prepareUpdate, pruneOldUpdateDirs } from './services/updater'
 const ai = new AiService({
@@ -61,7 +88,10 @@ function createWindow(): void {
     minHeight: 680,
     show: false,
     frame: false,
-    backgroundColor: '#0A0C0F',
+    // Alpha 是窗口创建选项，切换内置或本地图不需要销毁窗口。
+    transparent: supportsWindowAlpha,
+    resizable: true,
+    backgroundColor: supportsWindowAlpha ? CLEAR_WINDOW_BACKGROUND : '#0A0C0F',
     icon: join(app.getAppPath(), 'build', 'icon-256.png'),
     title: 'CS2 Demo Analyst',
     webPreferences: {
@@ -72,10 +102,12 @@ function createWindow(): void {
     }
   })
 
+  void appearance.refresh().catch((error) => console.warn('[appearance] initialization failed', error))
   mainWindow.on('ready-to-show', () => mainWindow?.show())
 
-  mainWindow.on('maximize', () => mainWindow?.webContents.send('window:maximized', true))
-  mainWindow.on('unmaximize', () => mainWindow?.webContents.send('window:maximized', false))
+  // 事件载荷按 MainEvent 约定包装为 { maximized }，确保渲染层图标与最大化状态实时同步
+  mainWindow.on('maximize', () => mainWindow?.webContents.send('window:maximized', { maximized: true }))
+  mainWindow.on('unmaximize', () => mainWindow?.webContents.send('window:maximized', { maximized: false }))
 
   // 外链统一交给系统浏览器；其他 window.open 一律拒绝，避免弹出不可控窗口。
   // 只拦截新窗口请求，不影响 loadURL/loadFile 的应用内导航。
@@ -96,8 +128,10 @@ function createWindow(): void {
     mainWindow.loadFile(join(__dirname, '../renderer/index.html'), { hash: route })
   }
 
-  mainWindow.on('closed', () => {
-    mainWindow = null
+  const currentWindow = mainWindow
+  currentWindow.once('closed', () => {
+    appearance.releaseWindow(currentWindow)
+    if (mainWindow === currentWindow) mainWindow = null
   })
 }
 
@@ -113,17 +147,47 @@ function registerIpc(): void {
   ipcMain.handle('window:close', () => mainWindow?.close())
   ipcMain.handle('window:isMaximized', () => mainWindow?.isMaximized() ?? false)
 
+  // 背景只属于主窗口；选图始终由原生对话框返回用户明确授权的路径。
+  const assertAppearanceRenderer = (event: Electron.IpcMainInvokeEvent) => {
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
+      throw new Error('Appearance is only available to the main window')
+    }
+  }
+  ipcMain.handle('appearance:getBackdrop', (event) => {
+    assertAppearanceRenderer(event)
+    return appearance.refresh()
+  })
+  ipcMain.handle('appearance:setBackdrop', (event, mode: unknown) => {
+    assertAppearanceRenderer(event)
+    return appearance.setBackdrop(mode)
+  })
+  ipcMain.handle('appearance:pickWallpaper', (event) => {
+    assertAppearanceRenderer(event)
+    return appearance.pickWallpaper()
+  })
+
   // 设置
   ipcMain.handle('settings:get', () => getSettings())
+  ipcMain.handle('settings:encryptionStatus', async () => ({
+    active: await isSecretEncryptionActive()
+  }))
   ipcMain.handle('settings:set', async (_e, patch: Partial<Settings>) => {
     const seq = ++settingsSetSeq
     try {
-      const settings = await updateSettings(patch)
+      // 设置页可能回传整组旧 ui。背景选择只由 appearance 通道写入，以免被主题/引导操作覆盖。
+      const settings = await updateSettings(patch.ui ? {
+        ...patch,
+        ui: { theme: patch.ui.theme, onboardingDone: patch.ui.onboardingDone }
+      } : patch)
+      if (patch.ui?.theme !== undefined) {
+        void appearance.refresh().catch((error) => console.warn('[appearance] theme sync failed', error))
+      }
       if (patch.libraryRoots) {
         await library.setRoots(patch.libraryRoots)
       }
       if (patch.cs2?.installPath !== undefined) {
         live.setInstallPath(patch.cs2.installPath)
+        mapPreviews.reset()
       }
       if (patch.cs2?.vconsolePort !== undefined) {
         live.setPorts(patch.cs2.vconsolePort)
@@ -152,12 +216,40 @@ function registerIpc(): void {
   ipcMain.handle('library:removeRoot', (_e, root: string) => library.removeRoot(root))
   ipcMain.handle('library:rescan', () => library.rescan())
   ipcMain.handle('library:remove', (_e, id: string, opts?: { deleteFile?: boolean }) =>
-    library.remove(id, opts)
+    library.remove(id, opts).finally(() => {
+      void bookmarkStore.removeForDemo(id).catch(() => {})
+    })
   )
   ipcMain.handle('library:parse', (_e, id: string, force?: boolean) => library.parse(id, force))
   ipcMain.handle('library:parseAll', () => library.parseAll())
   ipcMain.handle('library:detectPlatformRoots', () => library.detectPlatformRoots())
   ipcMain.handle('library:autoAddPlatformRoots', () => library.autoAddPlatformRoots())
+  ipcMain.handle('library:importPaths', (_e, paths: string[]) => library.importPaths(paths))
+
+  // 书签 / 待剪辑清单
+  ipcMain.handle('bookmarks:list', (_e, demoId?: string) => bookmarkStore.list(demoId))
+  ipcMain.handle(
+    'bookmarks:add',
+    (
+      _e,
+      item: {
+        demoId: string
+        tick: number
+        timeSec: number
+        roundNum?: number
+        tag: BookmarkTag
+        label: string
+        note?: string
+        playerName?: string
+      }
+    ) => bookmarkStore.add(item)
+  )
+  ipcMain.handle(
+    'bookmarks:update',
+    (_e, id: string, patch: { tag?: BookmarkTag; label?: string; note?: string }) =>
+      bookmarkStore.update(id, patch)
+  )
+  ipcMain.handle('bookmarks:remove', (_e, id: string) => bookmarkStore.remove(id))
 
   // 收藏
   ipcMain.handle('favorites:list', async () => {
@@ -184,6 +276,7 @@ function registerIpc(): void {
   ipcMain.handle('voice:extract', (_e, id: string) => library.extractVoice(id))
   // 语音分割：提取 + VAD 切段（不转写，无需 API Key），返回分段数
   ipcMain.handle('voice:split', (_e, id: string) => library.splitVoice(id))
+  ipcMain.handle('voice:revealSplitFolder', (_e, id: string) => library.revealSplitFolder(id))
   // 语音切片播放：返回 base64 编码的小 WAV（字符串过 contextBridge 无损；
   // Buffer 会被序列化成普通对象，renderer 无法还原为可播放的 Blob）
   ipcMain.handle(
@@ -248,7 +341,7 @@ function registerIpc(): void {
     async (
       _e,
       opts?: {
-        toolsMode?: boolean
+        demoId?: string
         playDemoPath?: string
         hudMode?: HudMode
         muteHudMode?: MuteHudMode
@@ -257,10 +350,36 @@ function registerIpc(): void {
       }
     ) => {
       const s = await getSettings()
-      return live.launch(
+      let playDemoPath = opts?.playDemoPath
+      let tvVoiceIndices = opts?.tvVoiceIndices
+      let unknownMuteSlots: string[] | undefined
+
+      if (opts?.demoId) {
+        const detail = await library.detail(opts.demoId).catch(() => null)
+        const meta =
+          detail?.meta ??
+          (await library.list().catch(() => [])).find((item) => item.id === opts.demoId) ??
+          null
+        if (!playDemoPath && meta?.path) {
+          playDemoPath = meta.path
+        }
+        if (!tvVoiceIndices) {
+          const computed = computeVoiceMask(
+            meta?.players ?? [],
+            s.overlay?.mutedPlayers ?? []
+          )
+          tvVoiceIndices = { low: computed.low, high: computed.high }
+          if (computed.unknownSlots.length > 0) {
+            unknownMuteSlots = computed.unknownSlots
+          }
+        }
+      }
+
+      const result = await live.launch(
         {
-          ...opts,
-          toolsMode: opts?.toolsMode ?? (s.cs2.playMode === 'tools'),
+          playDemoPath,
+          startTick: opts?.startTick,
+          tvVoiceIndices,
           hudMode: opts?.hudMode ?? s.cs2.hudMode ?? 'inject',
           // 静态 per-launch：播放中修改设置，下次启动才生效
           muteHudMode: opts?.muteHudMode ?? s.overlay.muteHudMode ?? 'badge'
@@ -268,12 +387,12 @@ function registerIpc(): void {
         s.cs2.launchArgs ?? '',
         s.cs2.installPath
       )
+      return unknownMuteSlots ? { ...result, unknownMuteSlots } : result
     }
   )
   ipcMain.handle('live:setVoiceMask', (_e, { low, high }: { low: number; high: number }) =>
     live.setVoiceMask(low, high)
   )
-  ipcMain.handle('live:installGsi', () => Promise.resolve(null))
   ipcMain.handle('live:locateInstall', () => live.locateInstall())
   ipcMain.handle('live:steamSafety', () => smokeTest ? null : live.getSteamSafety())
   ipcMain.handle('live:restoreCleanFiles', () => live.restoreCleanFiles())
@@ -378,6 +497,70 @@ function registerIpc(): void {
     if (typeof url === 'string' && /^https?:\/\//.test(url)) return shell.openExternal(url)
   })
   ipcMain.handle('app:dataDir', () => app.getPath('userData'))
+  ipcMain.handle(
+    'app:saveTextFile',
+    async (
+      _e,
+      opts: {
+        defaultName: string
+        content: string
+        filters?: { name: string; extensions: string[] }[]
+        openAfterSave?: boolean
+      }
+    ): Promise<ExportFileResult> => {
+      if (!mainWindow) return { ok: false, error: 'Window unavailable' }
+      try {
+        const res = await dialog.showSaveDialog(mainWindow, {
+          defaultPath: opts.defaultName,
+          filters: opts.filters
+        })
+        if (res.canceled || !res.filePath) return { ok: false, canceled: true }
+        await writeFile(res.filePath, opts.content, 'utf-8')
+        if (opts.openAfterSave) {
+          void shell.openPath(res.filePath).catch(() => {})
+        }
+        return { ok: true, path: res.filePath }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        recordDiagnosticLog('export', msg)
+        return { ok: false, error: msg }
+      }
+    }
+  )
+  ipcMain.handle('app:exportDiagnostics', async (): Promise<ExportFileResult> => {
+    if (!mainWindow) return { ok: false, error: 'Window unavailable' }
+    try {
+      const { engineStatus } = await import('./services/engines')
+      const [settings, steamSafety, engines, demos, secretEncrypted] = await Promise.all([
+        getSettings(),
+        smokeTest ? Promise.resolve(null) : live.getSteamSafety().catch(() => null),
+        engineStatus().catch(() => ({})),
+        library.list().catch(() => []),
+        isSecretEncryptionActive()
+      ])
+      const content = buildDiagnosticBundle({
+        appVersion: getDisplayVersion(),
+        settings,
+        steamSafety,
+        engines,
+        demos,
+        secretEncrypted
+      })
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+      const res = await dialog.showSaveDialog(mainWindow, {
+        defaultPath: `cs2-demo-analyst-diagnostics-${stamp}.json`,
+        filters: [{ name: 'JSON', extensions: ['json'] }]
+      })
+      if (res.canceled || !res.filePath) return { ok: false, canceled: true }
+      await writeFile(res.filePath, content, 'utf-8')
+      shell.showItemInFolder(res.filePath)
+      return { ok: true, path: res.filePath }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      recordDiagnosticLog('diagnostics', msg)
+      return { ok: false, error: msg }
+    }
+  })
 
   // ─── 更新检测 IPC ───
   ipcMain.handle('update:check', (_e, opts?: { force?: boolean }) => checkForUpdate(opts))
@@ -430,24 +613,10 @@ function registerIpc(): void {
 
 // ─── 更新检测（GitHub Releases）─────────────────────────────────────────────
 
-const UPDATE_REPO = 'B-LIPSTICK/cs2-demo-analyst'
+const UPDATE_REPO = BRAND.updateRepo
 /** 内存缓存：6 小时内不重复请求 GitHub（手动强制检查除外） */
 const UPDATE_CACHE_MS = 6 * 60 * 60 * 1000
 let updateCache: { at: number; result: UpdateCheckResult } | null = null
-
-/** 'v1.2.3' / '1.2.3' → [1,2,3]；解析失败返回 null */
-function parseVer(v: string): number[] | null {
-  const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(v.trim())
-  if (!m) return null
-  return [Number(m[1]), Number(m[2]), Number(m[3])]
-}
-
-function newerVer(a: number[], b: number[]): boolean {
-  for (let i = 0; i < 3; i++) {
-    if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0)
-  }
-  return false
-}
 
 /**
  * 拉取 GitHub 最新 Release 并比较版本。
@@ -463,7 +632,7 @@ async function checkForUpdate(opts?: { force?: boolean }): Promise<UpdateCheckRe
   const fail = (error: string): UpdateCheckResult => ({ ok: false, hasUpdate: false, currentVersion, error })
   try {
     const res = await net.fetch(`https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, {
-      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'cs2-demo-analyst' },
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': BRAND.userAgent },
       signal: AbortSignal.timeout(8000)
     })
     if (!res.ok) return fail(`GitHub API ${res.status}`)
@@ -474,10 +643,9 @@ async function checkForUpdate(opts?: { force?: boolean }): Promise<UpdateCheckRe
       published_at?: string
       assets?: { name?: string; browser_download_url?: string; size?: number }[]
     }
-    const latest = parseVer(data.tag_name ?? '')
-    const cur = parseVer(currentVersion)
-    if (!latest || !cur) return fail('无法解析版本号')
-    const version = String(data.tag_name ?? '').replace(/^v/, '')
+    const version = String(data.tag_name ?? '').trim().replace(/^v/, '')
+    const hasUpdate = hasStableUpdate(version, currentVersion)
+    if (hasUpdate === null) return fail('无法解析版本号')
     // 一键更新用便携 zip：优先匹配「win64-portable.zip」，退而取第一个 .zip 资产。
     const assets = Array.isArray(data.assets) ? data.assets : []
     const zipAsset =
@@ -485,10 +653,10 @@ async function checkForUpdate(opts?: { force?: boolean }): Promise<UpdateCheckRe
       assets.find((a) => typeof a.name === 'string' && /\.zip$/i.test(a.name))
     const result: UpdateCheckResult = {
       ok: true,
-      hasUpdate: newerVer(latest, cur),
+      hasUpdate,
       currentVersion,
       version,
-      url: data.html_url ?? `https://github.com/${UPDATE_REPO}/releases`,
+      url: data.html_url ?? releasePageUrl(),
       notes: typeof data.body === 'string' ? data.body : '',
       publishedAt: data.published_at,
       assetUrl: zipAsset?.browser_download_url,
@@ -533,7 +701,9 @@ if (!gotLock) {
   })
 
   app.whenReady().then(() => {
+    protocol.handle('cs2-map', serveMapPreview)
     registerIpc()
+    app.once('will-quit', appearance.observeSystem())
     createWindow()
     // Smoke testing verifies the desktop window without touching a real game or library.
     if (!smokeTest) {
@@ -543,13 +713,8 @@ if (!gotLock) {
     }
     void getSettings().then((s) => {
       live.setInstallPath(s.cs2.installPath)
+      // live.start() 内部已串行执行一次启动期残留检查与暂存回收，避免并发竞争读写 gameinfo.gi
       if (!smokeTest) live.start()
-      // 启动时自动检查并清理历史遗留未签名文件（steam_appid.txt 等），确保 VAC 纯净
-      if (!smokeTest && s.cs2.installPath) {
-        void isCs2Running().then((running) => {
-          if (!running) void live.restoreCleanFiles().catch(() => {})
-        })
-      }
       // 开发模式: --ai-mock 本地生成 AI 回答（无需 Key/网络）
       if (process.argv.includes('--ai-mock')) {
         ai.setMock(true)
@@ -558,7 +723,7 @@ if (!gotLock) {
     })
 
     // 开发模式: --overlay-demo=<demoId|文件名片段> 等待解析完成后在悬浮层启动演示
-    const overlayDemoArg = process.argv.find((a) => a.startsWith('--overlay-demo='))
+    const overlayDemoArg = !smokeTest && process.argv.find((a) => a.startsWith('--overlay-demo='))
     if (overlayDemoArg) {
       const key = overlayDemoArg.slice('--overlay-demo='.length)
       ;(async () => {
@@ -581,7 +746,7 @@ if (!gotLock) {
       })()
     }
     // 开发模式: --fullpanel-demo=<demoId|文件名片段> 等待解析完成后启动全屏面板
-    const fullDemoArg = process.argv.find((a) => a.startsWith('--fullpanel-demo='))
+    const fullDemoArg = !smokeTest && process.argv.find((a) => a.startsWith('--fullpanel-demo='))
     if (fullDemoArg) {
       const key = fullDemoArg.slice('--fullpanel-demo='.length)
       ;(async () => {
@@ -604,7 +769,7 @@ if (!gotLock) {
       })()
     }
     // 开发模式: --transcribe=<demoId|文件名片段> 等待解析完成后执行转写并退出
-    const transcribeArg = process.argv.find((a) => a.startsWith('--transcribe='))
+    const transcribeArg = !smokeTest && process.argv.find((a) => a.startsWith('--transcribe='))
     if (transcribeArg) {
       const key = transcribeArg.slice('--transcribe='.length)
       ;(async () => {
@@ -642,30 +807,43 @@ if (!gotLock) {
       if (BrowserWindow.getAllWindows().length === 0) createWindow()
     })
 
-    // 冒烟模式：加载完成后退出（用于无头验证）
+    const shotIdx = process.argv.indexOf('--screenshot')
+    const shotPath = shotIdx >= 0 ? process.argv[shotIdx + 1] : undefined
+    const evalArg = process.argv.find((a) => a.startsWith('--eval-js='))
+    const isolatedProbe = smokeTest && !app.isPackaged && !!(shotPath || evalArg)
+    const runRendererProbe = async (): Promise<boolean> => {
+      if (!evalArg) return true
+      try {
+        const code = evalArg.slice('--eval-js='.length)
+        const result = await mainWindow?.webContents.executeJavaScript(code, true)
+        console.log(`[eval-js] result=${JSON.stringify(result) ?? 'undefined'}`)
+        return true
+      } catch (error) {
+        console.error('[eval-js] failed', error)
+        return false
+      }
+    }
+
+    // 冒烟模式默认加载即退。开发构建可以等待探针或截图完成，仍不启动游戏服务或扫描录像。
     if (smokeTest) {
-      mainWindow?.webContents.on('did-finish-load', () => {
+      mainWindow?.webContents.once('did-finish-load', () => {
         console.log(`[smoke] renderer loaded OK; version=${getDisplayVersion()}`)
-        setTimeout(() => app.exit(0), 500)
+        if (!isolatedProbe) setTimeout(() => app.exit(0), 500)
+        else if (!shotPath) void runRendererProbe().then((ok) => app.exit(ok ? 0 : 1))
       })
-      mainWindow?.webContents.on('did-fail-load', (_e, code, desc) => {
+      mainWindow?.webContents.once('did-fail-load', (_e, code, desc) => {
         console.error(`[smoke] load failed: ${code} ${desc}`)
         app.exit(1)
       })
     }
 
     // 截图模式：--screenshot <path> 渲染后直接捕获窗口内容（--shot-delay 毫秒可调）
-    const shotIdx = process.argv.indexOf('--screenshot')
-    if (shotIdx >= 0 && process.argv[shotIdx + 1]) {
-      const shotPath = process.argv[shotIdx + 1]
+    if (shotPath && (!smokeTest || isolatedProbe)) {
       const delayArg = process.argv.find((a) => a.startsWith('--shot-delay='))
       const delay = delayArg ? Number(delayArg.slice('--shot-delay='.length)) || 1600 : 1600
-      const isOverlayShot = Boolean(
-        process.argv.find((a) => a.startsWith('--overlay-demo=')) ||
-        process.argv.find((a) => a.startsWith('--fullpanel-demo='))
-      )
+      const isOverlayShot = Boolean(overlayDemoArg || fullDemoArg)
       const target = () => {
-        if (process.argv.find((a) => a.startsWith('--fullpanel-demo='))) {
+        if (fullDemoArg) {
           return import('./overlay').then((m) => m.getFullWindow())
         }
         if (isOverlayShot) {
@@ -675,16 +853,7 @@ if (!gotLock) {
       }
       const onLoaded = async () => {
         // 测试钩子：截图前在渲染进程执行 JS（模拟改设置/切语言等交互，验证 UI 不黑屏）
-        const evalArg = process.argv.find((a) => a.startsWith('--eval-js='))
-        if (evalArg) {
-          try {
-            const code = evalArg.slice('--eval-js='.length)
-            const r = await mainWindow?.webContents.executeJavaScript(code, true)
-            console.log(`[eval-js] result=${JSON.stringify(r) ?? 'undefined'}`)
-          } catch (e) {
-            console.error('[eval-js] failed', e)
-          }
-        }
+        const evalOk = await runRendererProbe()
         setTimeout(async () => {
           try {
             let win: BrowserWindow | null = null
@@ -697,17 +866,18 @@ if (!gotLock) {
             const { promises: fs } = await import('node:fs')
             await fs.writeFile(shotPath, image.toPNG())
             console.log(`[shot] saved ${shotPath}`)
+            app.exit(evalOk ? 0 : 1)
           } catch (e) {
             console.error('[shot] failed', e)
+            app.exit(1)
           }
-          app.exit(0)
         }, delay)
       }
       if (isOverlayShot) {
         // 悬浮层窗口加载完成后再等演示推进
         setTimeout(onLoaded, delay)
       } else {
-        mainWindow?.webContents.on('did-finish-load', onLoaded)
+        mainWindow?.webContents.once('did-finish-load', onLoaded)
       }
     }
   })

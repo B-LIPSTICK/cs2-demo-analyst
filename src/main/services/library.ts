@@ -4,14 +4,21 @@
  * - 顺序解析队列（deadem），进度/阶段事件推送到渲染层
  * - MOCK_LIBRARY=1 时使用确定性 mock 数据（开发预览用）
  */
-import { app, dialog, BrowserWindow } from 'electron'
+import { app, dialog, BrowserWindow, shell } from 'electron'
 import { createReadStream, createWriteStream, promises as fs } from 'node:fs'
 import { basename, dirname, join, extname } from 'node:path'
 import { createHash } from 'node:crypto'
 import { constants as zlibConstants, createInflateRaw } from 'node:zlib'
 import { pipeline } from 'node:stream/promises'
 import AdmZip from 'adm-zip'
-import type { DemoDetail, DemoMeta, DetectedPlatformRoot, Settings } from '@shared/types'
+import type {
+  DemoDetail,
+  DemoMeta,
+  DetectedPlatformRoot,
+  ImportDropResult,
+  Settings,
+  VoiceFolderResult
+} from '@shared/types'
 import { parseDemo, cleanPlayerName } from './parser'
 import { getMockDetail, getMockLibrary } from './mock'
 import { updateSettings } from './settings'
@@ -21,9 +28,15 @@ import {
   pruneVoicesCache,
   removeVoicesCache,
   splitVoice as asrSplit,
-  transcribeDemo
+  transcribeDemo,
+  voicesDir
 } from './asr'
-import { extractVoiceIndex, pruneVoiceIndexCache, removeVoiceIndexCache } from './voiceIndex'
+import {
+  extractVoiceIndex,
+  extractVoiceIndexCached,
+  pruneVoiceIndexCache,
+  removeVoiceIndexCache
+} from './voiceIndex'
 
 export interface LibraryService {
   init(): Promise<void>
@@ -46,6 +59,8 @@ export interface LibraryService {
   cancelTranscribe(id?: string): void
   detectPlatformRoots(): Promise<DetectedPlatformRoot[]>
   autoAddPlatformRoots(): Promise<{ added: DetectedPlatformRoot[]; roots: string[] }>
+  importPaths(paths: string[]): Promise<ImportDropResult>
+  revealSplitFolder(id: string): Promise<VoiceFolderResult>
 }
 
 interface Store {
@@ -1201,6 +1216,12 @@ export function createLibraryService(
       },
       async autoAddPlatformRoots() {
         return { added: [], roots: [] }
+      },
+      async importPaths() {
+        return { addedRoots: [], importedIds: [], errors: [] }
+      },
+      async revealSplitFolder() {
+        return { ok: false, count: 0 }
       }
     }
   }
@@ -1617,8 +1638,51 @@ export function createLibraryService(
 
     async detectVoice(id) {
       const meta = store.index[id] ?? getMockLibrary().find((m) => m.id === id)
-      const hasVoice = Boolean(meta?.hasVoice)
-      const voiceSec = meta?.voiceSec ?? 0
+      if (!meta) {
+        emit('voice:detected', { id, hasVoice: false, voiceSec: 0 })
+        return { hasVoice: false, voiceSec: 0 }
+      }
+      if (meta.hasVoice === true && (meta.voiceSec ?? 0) > 0) {
+        emit('voice:detected', { id, hasVoice: true, voiceSec: meta.voiceSec ?? 0 })
+        return { hasVoice: true, voiceSec: meta.voiceSec ?? 0 }
+      }
+      let hasVoice = Boolean(meta.hasVoice)
+      let voiceSec = meta.voiceSec ?? 0
+      try {
+        // 轻量扫描 SVC_VOICE_DATA：修复未解析新录像直接误判成「无语音」的问题
+        const idx = await extractVoiceIndexCached(meta.path, id)
+        hasVoice = idx.voicePacketCount > 0
+        if (hasVoice) {
+          const tr = meta.tickRate && meta.tickRate > 0 ? meta.tickRate : 64
+          let totalSec = 0
+          for (const ticks of Object.values(idx.pulsesBySlot)) {
+            if (!ticks || ticks.length === 0) continue
+            let spanStart = ticks[0]
+            let spanEnd = ticks[0]
+            for (let i = 1; i < ticks.length; i++) {
+              if (ticks[i] - spanEnd <= tr * 1.2) {
+                spanEnd = ticks[i]
+              } else {
+                totalSec += Math.max(0.4, (spanEnd - spanStart) / tr)
+                spanStart = ticks[i]
+                spanEnd = ticks[i]
+              }
+            }
+            totalSec += Math.max(0.4, (spanEnd - spanStart) / tr)
+          }
+          voiceSec = Math.max(1, Math.round(totalSec))
+        } else {
+          voiceSec = 0
+        }
+        if (store.index[id]) {
+          store.index[id].hasVoice = hasVoice
+          store.index[id].voiceSec = voiceSec
+          await persistIndex()
+          emit('library:item', { id, meta: store.index[id] })
+        }
+      } catch {
+        /* 无法读取文件时保留已有标记，避免崩溃 */
+      }
       emit('voice:detected', { id, hasVoice, voiceSec })
       return { hasVoice, voiceSec }
     },
@@ -1846,6 +1910,85 @@ export function createLibraryService(
         return { added: toAdd, roots: merged }
       }
       return { added: [], roots: store.roots }
+    },
+
+    /** 支持直接拖入 .dem / .zip 文件或文件夹：加入目录、取消忽略并立刻扫描入库 */
+    async importPaths(rawPaths: string[]): Promise<ImportDropResult> {
+      const addedRoots: string[] = []
+      const errors: string[] = []
+      const candidateRoots = new Set<string>()
+      const droppedFiles = new Set<string>()
+      const existingNorm = new Set(store.roots.map(normPath))
+
+      for (const raw of rawPaths) {
+        if (typeof raw !== 'string' || !raw.trim()) continue
+        try {
+          const st = await fs.stat(raw)
+          if (st.isDirectory()) {
+            candidateRoots.add(raw)
+          } else if (st.isFile()) {
+            const ext = extname(raw).toLowerCase()
+            if (ext === '.dem' || ext === '.zip') {
+              candidateRoots.add(dirname(raw))
+              droppedFiles.add(normPath(raw))
+            } else {
+              errors.push(basename(raw))
+            }
+          }
+        } catch {
+          errors.push(basename(raw))
+        }
+      }
+
+      const newRoots: string[] = []
+      for (const dir of candidateRoots) {
+        const norm = normPath(dir)
+        if (!existingNorm.has(norm)) {
+          existingNorm.add(norm)
+          newRoots.push(dir)
+          addedRoots.push(dir)
+        }
+      }
+
+      if (candidateRoots.size > 0) {
+        unignoreUnder([...candidateRoots])
+        if (newRoots.length > 0) {
+          await this.setRoots([...store.roots, ...newRoots])
+        } else {
+          await scan()
+        }
+      }
+
+      const importedIds: string[] = []
+      if (droppedFiles.size > 0) {
+        for (const meta of Object.values(store.index)) {
+          const pNorm = normPath(meta.path)
+          const cNorm = meta.containerPath ? normPath(meta.containerPath) : ''
+          if (droppedFiles.has(pNorm) || (cNorm && droppedFiles.has(cNorm))) {
+            importedIds.push(meta.id)
+          }
+        }
+      }
+      return { addedRoots, importedIds, errors }
+    },
+
+    /** 打开已提取的按选手分轨 WAV 目录（剪辑软件可直接拖入使用） */
+    async revealSplitFolder(id: string): Promise<VoiceFolderResult> {
+      const dir = voicesDir(id)
+      try {
+        const entries = await fs.readdir(dir)
+        const wavs = entries.filter((f) => /\.wav$/i.test(f) && !/\.compact\.wav$/i.test(f))
+        if (wavs.length === 0) return { ok: false, path: dir, count: 0 }
+        const err = await shell.openPath(dir)
+        if (err) {
+          const { spawn } = await import('node:child_process')
+          const child = spawn('explorer.exe', [dir], { detached: true, stdio: 'ignore' })
+          child.unref()
+        }
+        return { ok: true, path: dir, count: wavs.length }
+      } catch {
+        return { ok: false, path: dir, count: 0 }
+      }
     }
   }
 }

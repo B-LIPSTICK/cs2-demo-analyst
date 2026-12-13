@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import AdmZip from 'adm-zip'
 import type { UpdateInstallResult, UpdateProgress } from '@shared/types'
+import { BRAND } from '@shared/brand'
 
 /**
  * 绕过 Electron 的 asar 层。
@@ -26,15 +27,11 @@ const originalFs = require('original-fs') as typeof import('node:fs')
 const ofs = originalFs.promises
 
 /** zip 内顶层目录名（scripts/make-zip.ps1 打的包固定是这个） */
-const ZIP_ROOT = 'CS2-Demo-Analyst'
+const ZIP_ROOT = BRAND.zipRootFolder
 /** 便携版主程序文件名 */
-const APP_EXE = 'CS2 Demo Analyst.exe'
+const APP_EXE = BRAND.portableExeName
 /** 只允许从 GitHub 域名下载，避免把任意 URL 当更新源 */
-const ALLOWED_HOSTS = new Set([
-  'github.com',
-  'objects.githubusercontent.com',
-  'release-assets.githubusercontent.com'
-])
+const ALLOWED_HOSTS = new Set<string>(BRAND.allowedUpdateHosts)
 
 export interface UpdateInstallOptions {
   assetUrl: string

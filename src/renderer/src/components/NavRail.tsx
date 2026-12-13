@@ -1,14 +1,13 @@
-import type { ReactNode } from 'react'
-import { IcLibrary, IcTranscript, IcSettings, IcSpark } from './ui'
-import { useTKey, type TKey } from '@/i18n'
+import { AudioLines, ListVideo, Settings2, Sparkles, type LucideIcon } from 'lucide-react'
+import { useTKey } from '@/i18n'
 
 export type Page = 'library' | 'transcript' | 'ai' | 'settings'
 
-const ITEMS: { id: Page; icon: (p: { size?: number }) => ReactNode; tagKey?: TKey }[] = [
-  { id: 'library', icon: (p) => <IcLibrary {...p} /> },
-  { id: 'transcript', icon: (p) => <IcTranscript {...p} /> },
-  { id: 'ai', icon: (p) => <IcSpark {...p} />, tagKey: 'nav.aiTag' },
-  { id: 'settings', icon: (p) => <IcSettings {...p} /> }
+const ITEMS: { id: Page; icon: LucideIcon }[] = [
+  { id: 'library', icon: ListVideo },
+  { id: 'transcript', icon: AudioLines },
+  { id: 'ai', icon: Sparkles },
+  { id: 'settings', icon: Settings2 }
 ]
 
 export function NavRail({
@@ -20,30 +19,20 @@ export function NavRail({
 }) {
   const t = useTKey()
   return (
-    <nav className="navrail" aria-label="主导航">
+    <nav className="navrail" aria-label={t('nav.ariaMain')}>
       {ITEMS.map((it) => (
         <button
           key={it.id}
           type="button"
           className={`nav-item ${page === it.id ? 'active' : ''}`}
+          title={t(`nav.${it.id}`)}
           onClick={() => onNavigate(it.id)}
           aria-current={page === it.id ? 'page' : undefined}
         >
-          {it.icon({ size: 15 })}
+          <it.icon className="ic" aria-hidden="true" size={18} />
           <span>{t(`nav.${it.id}`)}</span>
-          {it.tagKey && <span className="tag">{t(it.tagKey)}</span>}
         </button>
       ))}
-      <div className="nav-foot">
-        <button
-          type="button"
-          className="nav-credit-btn"
-          onClick={() => window.api.app.openUrl('https://space.bilibili.com/3632307015518585')}
-          title="访问 B-LIPSTICK 的 Bilibili 空间"
-        >
-          {t('nav.credit')}
-        </button>
-      </div>
     </nav>
   )
 }

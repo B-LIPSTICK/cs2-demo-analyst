@@ -4,6 +4,7 @@
  */
 import type { KeyboardEvent } from 'react'
 import type { RoundInfo } from '@shared/types'
+import { useT } from '@/i18n'
 
 interface TimelineProps {
   rounds: RoundInfo[]
@@ -24,6 +25,7 @@ function activateOnKey(e: KeyboardEvent<Element>, action: () => void) {
 }
 
 export function Timeline({ rounds, selectedRound, onSelectRound }: TimelineProps) {
+  const { t: tr, tf } = useT()
   // 每回合结束后的比分与分差
   let t = 0
   let c = 0
@@ -54,17 +56,21 @@ export function Timeline({ rounds, selectedRound, onSelectRound }: TimelineProps
             role="button"
             tabIndex={0}
             focusable="true"
-            aria-label={`第 ${p.r} 回合，分差 ${p.diff > 0 ? '+' : ''}${p.diff}`}
+            aria-label={tf('timeline.roundDiffAria', { r: p.r, diff: `${p.diff > 0 ? '+' : ''}${p.diff}` })}
             aria-pressed={selectedRound === p.r}
             onClick={() => onSelectRound(p.r)}
             onKeyDown={(e) => activateOnKey(e, () => onSelectRound(p.r))}
           >
-            <title>{`R${p.r} · 分差 ${p.diff > 0 ? '+' : ''}${p.diff}`}</title>
+            <title>{tf('timeline.roundDiffTitle', { r: p.r, diff: `${p.diff > 0 ? '+' : ''}${p.diff}` })}</title>
           </circle>
         ))}
       </svg>
       <div className="track">
-        {rounds.map((r) => (
+        {rounds.map((r) => {
+          const winnerLabel =
+            r.winner === 'T' ? tr('timeline.winT') : r.winner === 'CT' ? tr('timeline.winCT') : tr('timeline.winUnknown')
+          const winnerShort = r.winner === 'T' ? 'T' : r.winner === 'CT' ? 'CT' : '-'
+          return (
           <div
             key={r.roundNum}
             className={`seg ${r.winner === 'T' ? 'win-t' : r.winner === 'CT' ? 'win-ct' : ''} ${
@@ -73,13 +79,14 @@ export function Timeline({ rounds, selectedRound, onSelectRound }: TimelineProps
             style={{ left: `${(r.roundNum - 1) / rounds.length * 100}%`, width: `${100 / rounds.length}%` }}
             role="button"
             tabIndex={0}
-            aria-label={`第 ${r.roundNum} 回合，${r.winner === 'T' ? 'T 胜' : r.winner === 'CT' ? 'CT 胜' : '结果未知'}，${r.kills.length} 击杀`}
+            aria-label={tf('timeline.roundKillsAria', { r: r.roundNum, winner: winnerLabel, kills: r.kills.length })}
             aria-pressed={selectedRound === r.roundNum}
             onClick={() => onSelectRound(r.roundNum)}
             onKeyDown={(e) => activateOnKey(e, () => onSelectRound(r.roundNum))}
-            title={`R${r.roundNum} · ${r.winner === 'T' ? 'T' : r.winner === 'CT' ? 'CT' : '-'} · ${r.kills.length} 击杀`}
+            title={tf('timeline.roundKillsTitle', { r: r.roundNum, winner: winnerShort, kills: r.kills.length })}
           />
-        ))}
+          )
+        })}
       </div>
       <div className="rlabels">
         {rounds.map((r) => (

@@ -11,7 +11,10 @@
  */
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
-import type { SteamSafetyReport } from '@shared/types'
+import type { MuteHudMode, SteamSafetyReport } from '@shared/types'
+import { deriveMutedSlots, type VoiceMask } from '../../shared/voiceMask'
+import { extractVoiceIndexCached, type VoiceIndex } from './voiceIndex'
+import { buildVjsResource, buildVoiceDataJs, buildVpk } from './vpk'
 
 export const STATIC_VPK = 'dsh_voice_override.vpk'
 export const SESSION_VPK = 'dsh_voice_session.vpk'
@@ -154,6 +157,58 @@ function removeSearchPaths(
 }
 
 export class DemoInjector {
+  private readonly staticVpkLoader?: () => Promise<Buffer | null>
+  private readonly voiceIndexLoader?: (demoPath: string) => Promise<VoiceIndex>
+
+  constructor(opts?: {
+    readStaticVpk?: () => Promise<Buffer | null>
+    extractVoiceIndex?: (demoPath: string) => Promise<VoiceIndex>
+  }) {
+    this.staticVpkLoader = opts?.readStaticVpk
+    this.voiceIndexLoader = opts?.extractVoiceIndex
+  }
+
+  /**
+   * 一站式准备游戏内语音 HUD 会话（Voice HUD 唯一路径）：
+   * 提取语音索引 → 推导静音槽位 → 生成会话 VPK（vjs_c）→ 读取静态 VPK → 事务化写入 overrides 与 gameinfo.gi。
+   */
+  async prepareVoiceHudSession(
+    installPath: string,
+    opts: {
+      demoPath: string
+      tvVoiceIndices?: VoiceMask | null
+      muteMode?: MuteHudMode
+    }
+  ): Promise<string | null> {
+    try {
+      const extract = this.voiceIndexLoader ?? extractVoiceIndexCached
+      const index = await extract(opts.demoPath)
+      const mutedSlots = deriveMutedSlots(index.pulsesBySlot, opts.tvVoiceIndices)
+      const js = buildVoiceDataJs({
+        voicePacketCount: index.voicePacketCount,
+        pulsesBySlot: index.pulsesBySlot,
+        players: {},
+        mutedSlots,
+        muteMode: opts.muteMode === 'hide' ? 'hide' : 'badge'
+      })
+      const sessionVpk = Buffer.from(
+        buildVpk([
+          {
+            ext: 'vjs_c',
+            path: 'panorama/scripts/hud',
+            name: 'dsh_voice_data',
+            data: buildVjsResource(js)
+          }
+        ])
+      )
+      const staticVpk = await this.readStaticVpk()
+      if (!staticVpk) return '游戏内语音 HUD 资源缺失（请重新构建应用）'
+      return await this.install(installPath, { staticVpk, sessionVpk })
+    } catch (err) {
+      return `语音索引提取失败: ${err instanceof Error ? err.message : String(err)}`
+    }
+  }
+
   /** 部署 VPK + 注入 SearchPath；返回错误信息或 null */
   async install(
     installPath: string,
@@ -169,11 +224,13 @@ export class DemoInjector {
 
     // ① 备份（首次）
     const backup = join(csgo, INJECT_BACKUP)
+    let createdBackup = false
     try {
       await fs.access(backup)
     } catch {
       try {
         await fs.copyFile(gameInfo, backup)
+        createdBackup = true
       } catch {
         return '无法备份 gameinfo.gi（检查目录权限）'
       }
@@ -191,6 +248,9 @@ export class DemoInjector {
     const rollbackVpks = async () => {
       for (const name of [STATIC_VPK, SESSION_VPK]) {
         await fs.unlink(join(overrides, name)).catch(() => {})
+      }
+      if (createdBackup) {
+        await fs.unlink(backup).catch(() => {})
       }
     }
     try {
@@ -286,11 +346,6 @@ export class DemoInjector {
     // 无法可靠确认由本项目创建（Steam/CS2 自身也可能生成），按保守原则不删除。
 
     return errors.length ? `清理失败：${errors.join('；')}` : null
-  }
-
-  /** 移除自己的 SearchPath + 删除 VPK */
-  async uninstall(installPath: string): Promise<void> {
-    await this.cleanAll(installPath)
   }
 
   /** 当前是否已注入（用于启动前检查/状态展示） */
@@ -389,6 +444,7 @@ export class DemoInjector {
 
   /** 读取静态 VPK 资产（随应用分发） */
   async readStaticVpk(): Promise<Buffer | null> {
+    if (this.staticVpkLoader) return this.staticVpkLoader()
     // 开发: 项目 assets/panorama/；打包: extraResources 或 asar 内
     const candidates = [
       join(process.cwd(), 'assets', 'panorama', STATIC_VPK),

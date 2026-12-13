@@ -16,6 +16,7 @@ import {
   type SVGProps
 } from 'react'
 import { createPortal } from 'react-dom'
+import { useTKey } from '@/i18n'
 
 // ─── 图标（stroke 风格，与设计系统一致） ─────────────────────────────────────
 
@@ -272,6 +273,39 @@ export function SectionHead({
 
 // ─── 按钮 ───────────────────────────────────────────────────────────────────
 
+export const IcCheck = (p: IcProps) => (
+  <Base {...p}>
+    <path d="M20 6L9 17l-5-5" />
+  </Base>
+)
+
+export const IcBookmark = (p: IcProps) => (
+  <Base {...p}>
+    <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+  </Base>
+)
+
+export const IcFileText = (p: IcProps) => (
+  <Base {...p}>
+    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+    <path d="M14 2v6h6M16 13H8M16 17H8M10 9H8" />
+  </Base>
+)
+
+export const IcShieldCheck = (p: IcProps) => (
+  <Base {...p}>
+    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+    <path d="M9 12l2 2 4-4" />
+  </Base>
+)
+
+export const IcUpload = (p: IcProps) => (
+  <Base {...p}>
+    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+    <path d="M17 8l-5-5-5 5M12 3v12" />
+  </Base>
+)
+
 export function Btn({
   variant,
   size,
@@ -392,6 +426,7 @@ export function Avatar({
   avatar?: string
   muted?: boolean
 }) {
+  const t = useTKey()
   const cls = team === 'T' ? 't' : team === 'CT' ? 'ct' : team
   const badgeSize = Math.max(9, Math.round(size * 0.48))
   return (
@@ -408,7 +443,7 @@ export function Avatar({
         justifyContent: 'center',
         flex: 'none'
       }}
-      title={muted ? `${name} (已静音)` : name}
+      title={muted ? `${name} (${t('ui.mutedSuffix')})` : name}
     >
       <span
         style={{
@@ -605,6 +640,7 @@ export function VoicePlayButton({
   seg: { steamId?: string; playerName: string; startSec: number; endSec: number }
   size?: number
 }) {
+  const t = useTKey()
   const toast = useToast()
   const [playing, setPlaying] = useState(false)
 
@@ -624,7 +660,7 @@ export function VoicePlayButton({
     try {
       const b64 = await window.api.voice.play(demoId, seg)
       if (!b64) {
-        toast.push('语音文件不存在（需先提取/转写语音）', 'warn')
+        toast.push(t('ui.voicePlayMissing'), 'warn')
         return
       }
       // base64 → Uint8Array → Blob（主进程传字符串，避免 Buffer 序列化失真）
@@ -656,15 +692,15 @@ export function VoicePlayButton({
         stopVoice()
         toast.push(msg, 'err')
       }
-      audio.onerror = () => fail('播放失败（语音文件可能已损坏）')
+      audio.onerror = () => fail(t('ui.voicePlayBroken'))
       try {
         await audio.play()
         setPlaying(true)
       } catch {
-        fail('播放失败')
+        fail(t('ui.voicePlayFailed'))
       }
     } catch {
-      toast.push('播放失败', 'err')
+      toast.push(t('ui.voicePlayFailed'), 'err')
     }
   }
 
@@ -676,8 +712,8 @@ export function VoicePlayButton({
         e.stopPropagation()
         void toggle()
       }}
-      title={playing ? '停止' : '播放'}
-      aria-label={playing ? '停止播放语音' : '播放语音'}
+      title={playing ? t('ui.voiceStop') : t('ui.voicePlay')}
+      aria-label={playing ? t('ui.voiceStopAria') : t('ui.voicePlayAria')}
     >
       {playing ? <IcPause size={size} /> : <IcPlay size={size} />}
     </button>
@@ -774,6 +810,7 @@ export function CustomSelect<T extends string = string>({
   style?: CSSProperties
   disabled?: boolean
 }) {
+  const t = useTKey()
   const [open, setOpen] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -889,7 +926,7 @@ export function CustomSelect<T extends string = string>({
               <span>{cur.label}</span>
             </span>
           ) : (
-            <span className="cs-placeholder">{placeholder ?? '请选择…'}</span>
+            <span className="cs-placeholder">{placeholder ?? t('ui.selectPlaceholder')}</span>
           )}
         </span>
         <svg
@@ -912,7 +949,7 @@ export function CustomSelect<T extends string = string>({
             ref={menuRef}
             id={menuId}
             role="listbox"
-            aria-label={placeholder ?? '选项'}
+            aria-label={placeholder ?? t('ui.selectAria')}
             className="custom-select-menu"
             style={{
               position: 'fixed',

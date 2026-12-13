@@ -1,13 +1,17 @@
-import { Component, Fragment, useCallback, useEffect, useState, type ReactNode } from 'react'
+import { Component, Fragment, useCallback, useEffect, useLayoutEffect, useState, type ReactNode } from 'react'
 import { I18nProvider, type Lang } from './i18n'
 import { ToastProvider } from './components/ui'
 import { TitleBar } from './components/TitleBar'
 import { NavRail, type Page } from './components/NavRail'
 import { UpdateDialog, type UpdateInfo } from './components/UpdateDialog'
+import { OnboardingModal } from './components/OnboardingModal'
+import { LiquidBackdrop } from './components/LiquidBackdrop'
+import { GlassOptics } from './components/GlassOptics'
 import { LibraryPage } from './pages/LibraryPage'
 import { TranscriptPage } from './pages/TranscriptPage'
 import { AiPage } from './pages/AiPage'
 import { SettingsPage } from './pages/SettingsPage'
+import { SOLID_BACKDROP, type BackdropState } from '@shared/appearance'
 import type { LiveStatus, Settings } from '@shared/types'
 import { zh } from './i18n/zh'
 import { en } from './i18n/en'
@@ -86,6 +90,7 @@ export default function App() {
   // 导航序号（navigate 每次 +1）：页面常驻下重复跳转同一 demo 时目标页也能感知
   const [navSeq, setNavSeq] = useState(0)
   const [settings, setSettings] = useState<Settings | null>(null)
+  const [backdrop, setBackdrop] = useState<BackdropState | null>(null)
   const [live, setLive] = useState<LiveStatus>({
     state: 'idle',
     cs2Running: false,
@@ -95,6 +100,8 @@ export default function App() {
   const [version, setVersion] = useState('1.0.0')
   const [maximized, setMaximized] = useState(false)
   const [update, setUpdate] = useState<UpdateInfo | null>(null)
+  const [onboardingOpen, setOnboardingOpen] = useState(false)
+  const [onboardingAutoChecked, setOnboardingAutoChecked] = useState(false)
 
   // 初始数据
   useEffect(() => {
@@ -110,10 +117,43 @@ export default function App() {
     return off
   }, [])
 
-  // 主题应用到根节点（明暗切换）
+  // 先订阅，避免设置读取与系统材质变化并发时，较旧的读取结果覆盖更新。
   useEffect(() => {
-    document.documentElement.dataset.theme = settings?.ui?.theme ?? 'dark'
-  }, [settings?.ui?.theme])
+    let mounted = true
+    let receivedEvent = false
+    const off = window.api.onEvent('appearance:backdrop', ({ backdrop: next }) => {
+      receivedEvent = true
+      setBackdrop(next)
+    })
+    void window.api.appearance.getBackdrop().then((next) => {
+      if (mounted && !receivedEvent) setBackdrop(next)
+    }).catch(() => {
+      if (mounted && !receivedEvent) {
+        setBackdrop({ mode: SOLID_BACKDROP, effective: SOLID_BACKDROP, systemAvailable: false, customAvailable: false })
+      }
+    })
+    return () => {
+      mounted = false
+      off()
+    }
+  }, [])
+
+  const theme = settings?.ui?.theme ?? 'dark'
+  const effectiveBackdrop = backdrop?.effective ?? SOLID_BACKDROP
+  // 只有主进程已切到窗口 Alpha，才移除 HTML 的不透明底色。
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = theme
+    document.documentElement.dataset.backdrop = effectiveBackdrop
+  }, [theme, effectiveBackdrop])
+
+  // 新用户首次打开且尚未接入录像目录时自动弹出 3 步引导
+  useEffect(() => {
+    if (!settings || onboardingAutoChecked) return
+    setOnboardingAutoChecked(true)
+    if (!settings.ui?.onboardingDone && (settings.libraryRoots?.length ?? 0) === 0) {
+      setOnboardingOpen(true)
+    }
+  }, [settings, onboardingAutoChecked])
 
   // 事件订阅
   useEffect(() => {
@@ -182,16 +222,25 @@ export default function App() {
       <I18nProvider lang={settings.language} onLangChange={onLangChange}>
         <ToastProvider>
           <div className="app">
+            <LiquidBackdrop backdrop={backdrop} />
+            <GlassOptics />
             {update && <UpdateDialog info={update} onClose={() => setUpdate(null)} />}
+            {onboardingOpen && (
+              <OnboardingModal settings={settings} onDone={() => setOnboardingOpen(false)} />
+            )}
             <TitleBar
               status={live}
               version={version}
-              theme={settings.ui.theme}
+              theme={theme}
+              backdrop={backdrop}
+              lang={settings.language}
               maximized={maximized}
               onToggleTheme={onToggleTheme}
-            />
-            <div className="app-body">
+              onToggleLang={() => onLangChange(settings.language === 'zh' ? 'en' : 'zh')}
+            >
               <NavRail page={route.page} onNavigate={(p) => navigate(p)} />
+            </TitleBar>
+            <div className="app-body">
               <main className={`page-scroll ${route.page === 'ai' ? 'no-scroll' : ''}`}>
                 {/* 页面常驻（display 显隐而非卸载）：切换页面后保留原页面状态
                     （选中的 demo、筛选、转写进度等不再丢失） */}
@@ -209,7 +258,11 @@ export default function App() {
                   <AiPage onGoSettings={() => navigate('settings')} />
                 </div>
                 <div className={`page-stage ${route.page === 'settings' ? 'active' : ''}`}>
-                  <SettingsPage settings={settings} version={version} />
+                  <SettingsPage
+                    settings={settings}
+                    version={version}
+                    onOpenOnboarding={() => setOnboardingOpen(true)}
+                  />
                 </div>
               </main>
             </div>

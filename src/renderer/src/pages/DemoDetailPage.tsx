@@ -4,9 +4,11 @@ import {
   Btn,
   Empty,
   IcBack,
+  IcBookmark,
   IcChat,
   IcChevronLeft,
   IcChevronRight,
+  IcFileText,
   IcFolder,
   IcJump,
   IcMic,
@@ -20,9 +22,35 @@ import {
   fmtTime,
   useToast
 } from '@/components/ui'
-import { useTKey } from '@/i18n'
+import { useT, useTKey } from '@/i18n'
 import { formatMapName } from '@/utils/format'
-import type { DemoDetail, KillEvent, PlayerInfo, RoundEndType, RoundInfo, Settings, TeamSide } from '@shared/types'
+import {
+  copyVoiceMaskCommandToClipboard,
+  playOrJumpDemo,
+  saveMutedPlayersSetting,
+  syncLiveVoiceMask
+} from '@/utils/playback'
+import { buildBookmarkPlaylist } from '@shared/exportFormats'
+import { buildMatchReportHtml } from '@shared/matchReport'
+import {
+  hasUsableVoiceSlot,
+  isPlayerMuted as checkPlayerMuted,
+  isTeamAllMuted,
+  muteAllPlayersList,
+  togglePlayerMuteList,
+  toggleTeamMuteList
+} from '@shared/voiceMask'
+import type {
+  BookmarkTag,
+  DemoBookmark,
+  DemoDetail,
+  KillEvent,
+  PlayerInfo,
+  RoundEndType,
+  RoundInfo,
+  Settings,
+  TeamSide
+} from '@shared/types'
 
 /** Enter / Space 激活自定义可点击容器；嵌套按钮自行处理键盘时忽略。 */
 function activateOnKey(e: ReactKeyboardEvent<Element>, action: () => void) {
@@ -30,48 +58,6 @@ function activateOnKey(e: ReactKeyboardEvent<Element>, action: () => void) {
     e.preventDefault()
     action()
   }
-}
-
-/** 判断选手是否有可用于 tv_listen_voice_indices 的有效槽位 (0~63)。 */
-function hasUsableVoiceSlot(p?: { slot?: number } | null): boolean {
-  return !!p && typeof p.slot === 'number' && Number.isInteger(p.slot) && p.slot >= 0 && p.slot < 64
-}
-
-/**
- * 根据选手列表与静音名单，计算 CS2 GOTV 录像回放语音位掩码 (tv_listen_voice_indices)
- * CS2: slot 0~31 对应 tv_listen_voice_indices 的 bit 0~31
- *      slot 32~63 对应 tv_listen_voice_indices_h 的 bit 0~31
- * 全开为 -1 (0xFFFFFFFF)
- */
-export function computeVoiceMask(
-  players: PlayerInfo[],
-  muted: Set<string>
-): { low: number; high: number; unknownSlots: string[] } {
-  if (!muted || muted.size === 0) {
-    return { low: -1, high: -1, unknownSlots: [] }
-  }
-
-  let low = 0xffffffff
-  let high = 0xffffffff
-  const unknownSlots = new Set<string>()
-
-  players.forEach((p) => {
-    const isMuted = (p.steamId && muted.has(p.steamId)) || (p.name && muted.has(p.name))
-    if (!isMuted) return
-    // ★无有效槽位的静音选手直接跳过：宁可不静音，也不能发送错误 bit 误伤其他选手。
-    if (!hasUsableVoiceSlot(p)) {
-      unknownSlots.add(p.name || p.steamId || '未知选手')
-      return
-    }
-    const slot = p.slot as number
-    if (slot >= 0 && slot < 32) {
-      low = (low & ~(1 << slot)) >>> 0
-    } else if (slot >= 32 && slot < 64) {
-      high = (high & ~(1 << (slot - 32))) >>> 0
-    }
-  })
-
-  return { low: low | 0, high: high | 0, unknownSlots: [...unknownSlots] }
 }
 
 export function DemoDetailPage({
@@ -83,7 +69,7 @@ export function DemoDetailPage({
   onBack: () => void
   onGoTranscript: () => void
 }) {
-  const t = useTKey()
+  const { t, tf, lang } = useT()
   const toast = useToast()
   const [detail, setDetail] = useState<DemoDetail | null>(null)
   const [selectedRound, setSelectedRound] = useState<number | 'all'>('all')
@@ -92,6 +78,18 @@ export function DemoDetailPage({
   const [transcribing, setTranscribing] = useState(false)
   const [splitting, setSplitting] = useState(false)
   const [progress, setProgress] = useState<{ stage: string; done: number; total: number; message?: string } | null>(null)
+  const [bookmarks, setBookmarks] = useState<DemoBookmark[]>([])
+  const [bmTagFilter, setBmTagFilter] = useState<BookmarkTag | 'all'>('all')
+  const [exportingReport, setExportingReport] = useState(false)
+
+  const loadBookmarks = useCallback(async () => {
+    const list = await window.api.bookmarks.list(id).catch(() => [])
+    setBookmarks(list)
+  }, [id])
+
+  useEffect(() => {
+    void loadBookmarks()
+  }, [loadBookmarks])
 
   useEffect(() => {
     let timer: NodeJS.Timeout | null = null
@@ -137,10 +135,10 @@ export function DemoDetailPage({
   const runSplit = async () => {
     if (splitting || transcribing) return
     setSplitting(true)
-    setProgress({ stage: 'voice-extract', done: 0, total: 1, message: '正在提取录像队内语音…' })
+    setProgress({ stage: 'voice-extract', done: 0, total: 1, message: t('detail.extractingVoice') })
     try {
       const n = await window.api.voice.split(id)
-      toast.push(`语音分割完成，已提取 ${n} 条玩家说话片段`)
+      toast.push(tf('detail.splitDoneToast', { n }))
       const d = await window.api.library.detail(id)
       if (d) setDetail(d)
     } catch (err) {
@@ -154,7 +152,7 @@ export function DemoDetailPage({
   const runTranscribe = async () => {
     if (splitting || transcribing) return
     setTranscribing(true)
-    setProgress({ stage: 'voice-extract', done: 0, total: 1, message: '正在提取并转写语音…' })
+    setProgress({ stage: 'voice-extract', done: 0, total: 1, message: t('detail.transcribingVoice') })
     try {
       await window.api.asr.transcribe(id)
       toast.push(t('library.transcribeDone'))
@@ -179,187 +177,203 @@ export function DemoDetailPage({
   const mutedSet = useMemo(() => new Set(settings?.overlay?.mutedPlayers ?? []), [settings?.overlay?.mutedPlayers])
 
   const isPlayerMuted = useCallback(
-    (p?: { steamId?: string; name: string } | null) => {
-      if (!p) return false
-      return (p.steamId ? mutedSet.has(p.steamId) : false) || (p.name ? mutedSet.has(p.name) : false)
-    },
+    (p?: { steamId?: string; name: string } | null) => checkPlayerMuted(p, mutedSet),
     [mutedSet]
   )
 
   const syncVoiceMaskToLive = useCallback(
     async (nextMutedKeys: string[]) => {
       if (!detail) return
-      const mask = computeVoiceMask(detail.meta.players ?? [], new Set(nextMutedKeys))
-      // 槽位未知的静音请求不进入位掩码；在提示里明确列出，避免用户误以为已闭麦。
-      const unknownNote =
-        mask.unknownSlots.length > 0 ? `；槽位未知已跳过：${mask.unknownSlots.join('、')}` : ''
-      const status = await window.api.live.getStatus().catch(() => null)
-      if (status?.cs2Running) {
-        const res = await window.api.live.setVoiceMask({ low: mask.low, high: mask.high }).catch(() => null)
-        if (res?.sent) {
-          toast.push(
-            `已向 CS2 发送消音指令 (tv_listen_voice_indices ${mask.low})${unknownNote}`,
-            mask.unknownSlots.length > 0 ? 'warn' : undefined
-          )
-        } else if (res?.cmd) {
-          try {
-            await navigator.clipboard.writeText(res.cmd)
-            toast.push(
-              `游戏未加 -vconsole 启动项无法自动注入，已复制闭麦指令 (${res.cmd})，可在控制台按 ~ 粘贴${unknownNote}`,
-              'warn'
-            )
-          } catch {
-            /* ignore */
-          }
-        }
-      }
+      await syncLiveVoiceMask({
+        players: detail.meta.players ?? [],
+        mutedKeys: nextMutedKeys,
+        toast,
+        t
+      })
     },
-    [detail, toast]
+    [detail, t, toast]
   )
 
   const copyVoiceMaskCommand = useCallback(async () => {
     if (!detail) return
-    const mask = computeVoiceMask(detail.meta.players ?? [], mutedSet)
-    const cmd = `tv_listen_voice_indices ${mask.low}; tv_listen_voice_indices_h ${mask.high}`
-    const unknownNote =
-      mask.unknownSlots.length > 0
-        ? `；槽位未知已跳过：${mask.unknownSlots.join('、')}（请手动处理这些选手）`
-        : ''
+    await copyVoiceMaskCommandToClipboard({
+      players: detail.meta.players ?? [],
+      muted: mutedSet,
+      toast,
+      t
+    })
+  }, [detail, mutedSet, t, toast])
+
+  const addBookmark = useCallback(
+    async (item: {
+      tick: number
+      timeSec: number
+      roundNum?: number
+      tag: BookmarkTag
+      label: string
+      playerName?: string
+    }) => {
+      try {
+        const created = await window.api.bookmarks.add({ demoId: id, ...item })
+        setBookmarks((prev) => [...prev, created].sort((a, b) => a.tick - b.tick))
+        toast.push(t('bookmarks.added'))
+      } catch {
+        toast.push(t('common.error'), 'err')
+      }
+    },
+    [id, t, toast]
+  )
+
+  const updateBookmark = useCallback(
+    async (bmId: string, patch: Partial<Pick<DemoBookmark, 'tag' | 'note'>>) => {
+      const updated = await window.api.bookmarks.update(bmId, patch).catch(() => null)
+      if (updated) {
+        setBookmarks((prev) => prev.map((b) => (b.id === bmId ? updated : b)))
+      }
+    },
+    []
+  )
+
+  const removeBookmark = useCallback(
+    async (bmId: string) => {
+      const ok = await window.api.bookmarks.remove(bmId).catch(() => false)
+      if (ok) {
+        setBookmarks((prev) => prev.filter((b) => b.id !== bmId))
+        toast.push(t('bookmarks.removed'))
+      }
+    },
+    [t, toast]
+  )
+
+  const copyBookmarkPlaylist = useCallback(async () => {
+    if (!detail || bookmarks.length === 0) return
+    const text = buildBookmarkPlaylist(bookmarks, {
+      mapName: formatMapName(detail.meta.mapName) || detail.meta.fileName,
+      leadInTicks: Math.round((detail.meta.tickRate ?? 64) * 4)
+    })
     try {
-      await navigator.clipboard.writeText(cmd)
-      toast.push(
-        `已复制消音指令: ${cmd}（在控制台按 ~ 粘贴执行；该指令在音频底层消音，不改变计分板头像）${unknownNote}`,
-        mask.unknownSlots.length > 0 ? 'warn' : undefined
-      )
+      await navigator.clipboard.writeText(text)
+      toast.push(tf('bookmarks.playlistCopied', { n: bookmarks.length }))
     } catch {
-      toast.push('复制失败，请检查剪贴板权限', 'err')
+      toast.push(t('playback.copyFailed'), 'err')
     }
-  }, [detail, mutedSet, toast])
+  }, [bookmarks, detail, t, tf, toast])
+
+  const exportMatchReport = useCallback(async () => {
+    if (!detail || exportingReport) return
+    setExportingReport(true)
+    try {
+      const chats = await window.api.ai.listChats().catch(() => [])
+      const matchedChat = chats.find((c) => c.demoId === detail.meta.id)
+      let aiSummary = ''
+      if (matchedChat) {
+        for (let i = matchedChat.messages.length - 1; i >= 0; i--) {
+          if (matchedChat.messages[i].role === 'assistant' && matchedChat.messages[i].text.trim()) {
+            aiSummary = matchedChat.messages[i].text.trim()
+            break
+          }
+        }
+      }
+      const html = buildMatchReportHtml({
+        detail,
+        bookmarks,
+        aiSummary,
+        lang
+      })
+      const base = (detail.meta.mapName ?? 'demo').replace(/[^A-Za-z0-9_-]+/g, '_')
+      const res = await window.api.app.saveTextFile({
+        defaultName: `${base}_match_report.html`,
+        content: html,
+        filters: [{ name: 'HTML Report (*.html)', extensions: ['html'] }],
+        openAfterSave: true
+      })
+      if (res.ok) toast.push(t('export.reportSuccess'))
+      else if (!res.canceled && res.error) toast.push(tf('export.reportFailed', { msg: res.error }), 'err')
+    } finally {
+      setExportingReport(false)
+    }
+  }, [bookmarks, detail, exportingReport, lang, t, tf, toast])
 
   const togglePlayerMute = useCallback(
     async (p: { steamId?: string; name: string; slot?: number }) => {
-      const key = p.steamId || p.name
-      if (!key) return
       const curList = settings?.overlay?.mutedPlayers ?? []
-      const isAlready = curList.includes(key) || (p.name && curList.includes(p.name)) || (p.steamId && curList.includes(p.steamId))
-      // ★槽位未知且尚未静音时拒绝：UI 不能显示“已静音”，更不能发送错误掩码。
-      //   若已有旧静音设置（isAlready），仍允许点击清除。
-      if (!hasUsableVoiceSlot(p) && !isAlready) {
-        toast.push(`${p.name} 槽位未知，无法自动闭麦`, 'warn')
+      const outcome = togglePlayerMuteList(curList, p)
+      if (!outcome.ok) {
+        if (outcome.reason === 'unknown-slot') {
+          toast.push(tf('detail.slotUnknownCannotMute', { name: p.name }), 'warn')
+        }
         return
       }
-      const nextList = isAlready
-        ? curList.filter((x) => x !== key && x !== p.name && x !== p.steamId)
-        : [...curList, key]
 
-      const updated = await window.api.settings.set({
-        overlay: {
-          ...(settings?.overlay ?? { enabled: false, position: 'bottom-left', clickThrough: false, scale: 1 }),
-          mutedPlayers: nextList
-        }
-      })
+      const updated = await saveMutedPlayersSetting(settings, outcome.nextList)
       setSettings(updated)
-      void syncVoiceMaskToLive(nextList)
-      if (isAlready) {
-        toast.push(`${p.name} 已解除静音`)
+      void syncVoiceMaskToLive(outcome.nextList)
+      if (outcome.action === 'unmuted') {
+        toast.push(tf('detail.playerUnmuted', { name: p.name }))
       } else {
-        toast.push(`${p.name} 已静音（游戏内与悬浮层同步生效）`, 'warn')
+        toast.push(tf('detail.playerMuted', { name: p.name }), 'warn')
       }
     },
-    [settings, syncVoiceMaskToLive, toast]
+    [settings, syncVoiceMaskToLive, tf, toast]
   )
 
   const muteAll = useCallback(async () => {
     if (!detail) return
-    const allPlayers = detail.meta.players ?? []
-    const muteable = allPlayers.filter((p) => hasUsableVoiceSlot(p))
-    const skipped = allPlayers.length - muteable.length
-    if (muteable.length === 0) {
-      toast.push('所有选手槽位未知，无法自动闭麦', 'warn')
+    const outcome = muteAllPlayersList(detail.meta.players ?? [])
+    if (!outcome.ok) {
+      toast.push(t('detail.allSlotsUnknown'), 'warn')
       return
     }
-    const allKeys = muteable.map((p) => p.steamId || p.name)
-    const updated = await window.api.settings.set({
-      overlay: {
-        ...(settings?.overlay ?? { enabled: false, position: 'bottom-left', clickThrough: false, scale: 1 }),
-        mutedPlayers: allKeys
-      }
-    })
+    const updated = await saveMutedPlayersSetting(settings, outcome.nextList)
     setSettings(updated)
-    void syncVoiceMaskToLive(allKeys)
+    void syncVoiceMaskToLive(outcome.nextList)
     toast.push(
-      skipped > 0
-        ? `已静音 ${muteable.length} 位选手，${skipped} 位槽位未知已跳过`
-        : `已一键静音全场 ${muteable.length} 位选手`,
+      outcome.skippedCount > 0
+        ? tf('detail.mutedPartial', { muted: outcome.mutedCount, skipped: outcome.skippedCount })
+        : tf('detail.mutedAll', { muted: outcome.mutedCount }),
       'warn'
     )
-  }, [detail, settings, syncVoiceMaskToLive, toast])
+  }, [detail, settings, syncVoiceMaskToLive, t, tf, toast])
 
   const unmuteAll = useCallback(async () => {
-    const updated = await window.api.settings.set({
-      overlay: {
-        ...(settings?.overlay ?? { enabled: false, position: 'bottom-left', clickThrough: false, scale: 1 }),
-        mutedPlayers: []
-      }
-    })
+    const updated = await saveMutedPlayersSetting(settings, [])
     setSettings(updated)
     void syncVoiceMaskToLive([])
-    toast.push('已解除全部选手的静音')
-  }, [settings, syncVoiceMaskToLive, toast])
+    toast.push(t('detail.unmutedAll'))
+  }, [settings, syncVoiceMaskToLive, t, toast])
 
   const isTeamMuted = useCallback(
-    (team: 'T' | 'CT') => {
-      // 只把有有效槽位的选手计入队伍静音状态；未知槽位无法自动闭麦。
-      const teamPlayers = (detail?.meta.players ?? []).filter(
-        (p) => p.team === team && hasUsableVoiceSlot(p)
-      )
-      if (teamPlayers.length === 0) return false
-      return teamPlayers.every((p) => isPlayerMuted(p))
-    },
-    [detail, isPlayerMuted]
+    (team: 'T' | 'CT') => isTeamAllMuted(detail?.meta.players ?? [], team, mutedSet),
+    [detail, mutedSet]
   )
 
   const toggleTeamMute = useCallback(
     async (team: 'T' | 'CT') => {
       if (!detail) return
-      const allTeamPlayers = (detail.meta.players ?? []).filter((p) => p.team === team)
-      if (allTeamPlayers.length === 0) return
-      const muteable = allTeamPlayers.filter((p) => hasUsableVoiceSlot(p))
-      if (muteable.length === 0) {
-        toast.push(`${team === 'T' ? 'T 阵营' : 'CT 阵营'}所有选手槽位未知，无法自动闭麦`, 'warn')
+      const cur = settings?.overlay?.mutedPlayers ?? []
+      const outcome = toggleTeamMuteList(cur, detail.meta.players ?? [], team)
+      const teamLabel = team === 'T' ? t('detail.teamTName') : t('detail.teamCTName')
+      if (!outcome.ok) {
+        if (outcome.reason === 'all-unknown-slots') {
+          toast.push(tf('detail.teamSlotsUnknown', { team: teamLabel }), 'warn')
+        }
         return
       }
-      const skipped = allTeamPlayers.length - muteable.length
-
-      const cur = settings?.overlay?.mutedPlayers ?? []
-      const allMuted = muteable.every((p) => isPlayerMuted(p))
-
-      let nextList: string[]
-      if (allMuted) {
-        // 恢复时清掉该队所有旧设置（含槽位未知的历史条目）。
-        nextList = cur.filter((x) => !allTeamPlayers.some((p) => x === p.steamId || x === p.name))
-        toast.push(`已恢复 ${team === 'T' ? 'T 阵营' : 'CT 阵营'} 全体选手语音`)
+      if (outcome.action === 'unmuted') {
+        toast.push(tf('detail.teamUnmuted', { team: teamLabel }))
       } else {
-        const teamKeys = muteable.map((p) => p.steamId || p.name)
-        nextList = [...new Set([...cur, ...teamKeys])]
         toast.push(
-          `已静音 ${team === 'T' ? 'T 阵营' : 'CT 阵营'} 全体选手${
-            skipped > 0 ? `（${skipped} 位槽位未知已跳过）` : ''
-          }`,
+          outcome.skippedCount > 0
+            ? tf('detail.teamMutedPartial', { team: teamLabel, skipped: outcome.skippedCount })
+            : tf('detail.teamMuted', { team: teamLabel }),
           'warn'
         )
       }
-
-      const updated = await window.api.settings.set({
-        overlay: {
-          ...(settings?.overlay ?? { enabled: false, position: 'bottom-left', clickThrough: false, scale: 1 }),
-          mutedPlayers: nextList
-        }
-      })
+      const updated = await saveMutedPlayersSetting(settings, outcome.nextList)
       setSettings(updated)
-      void syncVoiceMaskToLive(nextList)
+      void syncVoiceMaskToLive(outcome.nextList)
     },
-    [detail, isPlayerMuted, settings, syncVoiceMaskToLive, toast]
+    [detail, settings, syncVoiceMaskToLive, t, tf, toast]
   )
 
 
@@ -393,74 +407,20 @@ export function DemoDetailPage({
     }
   }, [id])
 
-  const jump = async (tick: number) => {
-    const jumped = await window.api.live.jumpTick(tick).catch(() => false)
-    if (jumped) {
-      toast.push(t('common.jumpDirectSuccess').replace('{tick}', String(tick)))
-      return
-    }
-    const cmd = `demo_gototick ${tick}`
-    try {
-      await navigator.clipboard.writeText(cmd)
-    } catch {
-      /* ignore */
-    }
-    const status = await window.api.live.getStatus().catch(() => null)
-    if (status?.cs2Running) {
-      toast.push(t('common.jumpCopiedRunning').replace('{cmd}', cmd))
-    } else {
-      toast.push(t('common.jumpCopied').replace('{cmd}', cmd))
-    }
-  }
-
-  /** 局外一键启动或局内跳转 */
+  /** 局外一键启动或局内跳转（三页统一：CS2 未运行直接拉起定位，运行中复制指令） */
   const playFromTick = async (tick?: number) => {
     if (!detail) return
-    if (typeof tick === 'number' && tick > 0) {
-      const jumped = await window.api.live.jumpTick(tick).catch(() => false)
-      if (jumped) {
-        toast.push(t('common.jumpDirectSuccess').replace('{tick}', String(tick)))
-        return
-      }
-    }
-    const cmd = typeof tick === 'number' && tick > 0 ? `demo_gototick ${tick}` : `playdemo "${detail.meta.path}"`
-    if (cmd) {
-      try {
-        await navigator.clipboard.writeText(cmd)
-      } catch {
-        /* ignore */
-      }
-    }
-    const status = await window.api.live.getStatus().catch(() => null)
-    if (status?.cs2Running) {
-      toast.push(t('common.jumpCopiedRunning').replace('{cmd}', cmd), 'warn')
-      return
-    }
-    const s = await window.api.settings.get()
-    const hudMode = s.cs2?.hudMode ?? 'inject'
-    if (hudMode !== 'off') toast.push(t('detail.voiceHudPreparing'))
-    const voiceIndices = computeVoiceMask(detail.meta.players ?? [], mutedSet)
-    if (voiceIndices.unknownSlots.length > 0) {
-      toast.push(
-        `槽位未知，无法自动闭麦：${voiceIndices.unknownSlots.join('、')}`,
-        'warn'
-      )
-    }
-    const r = await window.api.live.launch({
-      playDemoPath: detail.meta.path,
-      hudMode,
-      startTick: tick,
-      tvVoiceIndices: { low: voiceIndices.low, high: voiceIndices.high }
+    await playOrJumpDemo({
+      demoId: detail.meta.id,
+      demoPath: detail.meta.path,
+      tick,
+      toast,
+      t
     })
-    if (r.ok) {
-      if (typeof tick === 'number' && tick > 0) {
-        toast.push(t('common.jumpLaunched').replace('{tick}', String(tick)))
-      } else {
-        toast.push(t('detail.playLaunched'))
-      }
-    } else {
-      toast.push(r.error ?? t('common.error'), 'warn')
-    }
+  }
+
+  const jump = async (tick: number) => {
+    await playFromTick(tick)
   }
 
   /** 播放：调用 CS2 原生内置播放器（+exec cfg）稳定原画质播放 */
@@ -566,18 +526,18 @@ export function DemoDetailPage({
             lineHeight: 1.6
           }}
         >
-          <b>该模式暂不支持完整分析</b>
+          <b>{t('detail.unsupportedModeTitle')}</b>
           <span style={{ marginLeft: 8 }}>
-            检测到 {playerCount} 人阵容（可能为 Rush 等非 5v5 模式），已隐藏 5v5/MR12 专属统计与时间轴。
+            {tf('detail.unsupportedModeDesc', { count: playerCount })}
           </span>
         </div>
       )}
       {/* HUD 头部 */}
       <Panel className="hud-accent detail-hero" raised>
         <div className="detail-hero-body">
-          <div className="flex between detail-hero-head" style={{ alignItems: 'flex-start' }}>
-            <div>
-              <div className="flex gap-8" style={{ alignItems: 'center' }}>
+          <div className="detail-hero-head">
+            <div className="detail-hero-title">
+              <div className="flex gap-8 detail-map-heading">
                 <Btn variant="ghost" size="sm" onClick={onBack}>
                   <IcBack size={12} />
                   {t('common.back')}
@@ -587,7 +547,7 @@ export function DemoDetailPage({
                 </span>
                 {meta.hasVoice === true && (
                   <Tag tone="voice" dot>
-                    {t('library.voice')} · {Math.round(voiceSecs)}s
+                    {t('library.voice')}
                   </Tag>
                 )}
               </div>
@@ -595,12 +555,16 @@ export function DemoDetailPage({
                 {meta.fileName} · {fmtBytes(meta.sizeBytes)}
               </div>
             </div>
-            <div className="flex gap-8 detail-hero-actions" style={{ alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+            <div className="detail-hero-actions">
               <Btn
                 size="sm"
                 variant="accent"
                 onClick={playInCs2}
-                title={round ? `局外启动 CS2 并直接跳转至 R${round.roundNum} 开始播放` : '局外启动 CS2 播放完整录像'}
+                title={
+                  round
+                    ? tf('detail.playRoundTitle', { round: round.roundNum })
+                    : t('detail.playFullTitle')
+                }
               >
                 <IcJump size={12} />
                 {round ? t('detail.playRound').replace('{round}', String(round.roundNum)) : t('detail.playInCs2')}
@@ -612,9 +576,26 @@ export function DemoDetailPage({
                 title={t('detail.goTranscriptHint')}
               >
                 <IcTranscript size={12} />
-                {t('detail.goTranscript')} →
+                {t('detail.goTranscript')}
               </Btn>
-              <Btn size="sm" variant="ghost" className="detail-icon-btn" onClick={() => window.api.app.revealInFolder(meta.path)} title="在文件夹中定位 Demo">
+              <Btn
+                size="sm"
+                variant="ghost"
+                onClick={exportMatchReport}
+                disabled={exportingReport}
+                title={t('export.reportTip')}
+              >
+                <IcFileText size={12} />
+                {t('export.reportBtn')}
+              </Btn>
+              <Btn
+                size="sm"
+                variant="ghost"
+                className="detail-icon-btn"
+                onClick={() => window.api.app.revealInFolder(meta.path)}
+                title={t('detail.revealFileTitle')}
+                aria-label={t('detail.revealFileTitle')}
+              >
                 <IcFolder size={12} />
               </Btn>
             </div>
@@ -622,10 +603,17 @@ export function DemoDetailPage({
 
           {/* 比分条 */}
           <div className="detail-score-row">
-            <span className="detail-score t">{meta.scoreT}</span>
-            <span className="detail-score-sep">:</span>
-            <span className="detail-score ct">{meta.scoreCT}</span>
-            <div className="grow" />
+            <div className="detail-matchup">
+              <div className="detail-side t">
+                <span className="detail-side-label" title={meta.teamT}>T{meta.teamT && meta.teamT !== 'T' ? ` · ${meta.teamT}` : ''}</span>
+                <span className="detail-score">{meta.scoreT ?? '—'}</span>
+              </div>
+              <span className="detail-score-sep">:</span>
+              <div className="detail-side ct">
+                <span className="detail-side-label" title={meta.teamCT}>CT{meta.teamCT && meta.teamCT !== 'CT' ? ` · ${meta.teamCT}` : ''}</span>
+                <span className="detail-score">{meta.scoreCT ?? '—'}</span>
+              </div>
+            </div>
             <div className="detail-meta">
               {[
                 [t('library.duration'), fmtTime(meta.durationSec ?? 0)],
@@ -635,7 +623,7 @@ export function DemoDetailPage({
               ].map(([k, v]) => (
                 <div key={k} className="detail-meta-item">
                   <div className="detail-meta-label">{k}</div>
-                  <div className="mono detail-meta-value">{v}</div>
+                  <div className="detail-meta-value">{v}</div>
                 </div>
               ))}
             </div>
@@ -675,50 +663,47 @@ export function DemoDetailPage({
                     borderColor: 'rgba(255, 69, 58, 0.35)'
                   }}
                 >
-                  已静音 {mutedPlayerCount} 人
+                  {tf('detail.mutedCount', { n: mutedPlayerCount })}
                 </span>
               ) : (
                 <span className="muted" style={{ fontSize: 11.5, fontWeight: 'normal' }}>
-                  全员开麦
+                  {t('detail.allUnmutedBadge')}
                 </span>
               )}
             </div>
-            <div className="flex" style={{ alignItems: 'center', gap: 6 }}>
+            <div className="flex" style={{ alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
               {mutedPlayerCount > 0 ? (
                 <Btn size="sm" variant="ghost" onClick={unmuteAll}>
-                  全员恢复
+                  {t('detail.unmuteAllBtn')}
                 </Btn>
               ) : (
                 <Btn size="sm" variant="ghost" onClick={muteAll}>
-                  一键全员静音
+                  {t('detail.muteAllBtn')}
                 </Btn>
               )}
               <Btn
                 size="sm"
                 variant={isTeamMuted('T') ? 'secondary' : 'ghost'}
                 onClick={() => toggleTeamMute('T')}
-               
-                title={isTeamMuted('T') ? '恢复进攻方 (T) 全体选手语音' : '静音进攻方 (T) 全体选手'}
+                title={isTeamMuted('T') ? t('detail.unmuteTTip') : t('detail.muteTTip')}
               >
-                {isTeamMuted('T') ? '恢复 T' : '静音 T'}
+                {isTeamMuted('T') ? t('detail.unmuteTBtn') : t('detail.muteTBtn')}
               </Btn>
               <Btn
                 size="sm"
                 variant={isTeamMuted('CT') ? 'secondary' : 'ghost'}
                 onClick={() => toggleTeamMute('CT')}
-               
-                title={isTeamMuted('CT') ? '恢复防守方 (CT) 全体选手语音' : '静音防守方 (CT) 全体选手'}
+                title={isTeamMuted('CT') ? t('detail.unmuteCTTip') : t('detail.muteCTTip')}
               >
-                {isTeamMuted('CT') ? '恢复 CT' : '静音 CT'}
+                {isTeamMuted('CT') ? t('detail.unmuteCTBtn') : t('detail.muteCTBtn')}
               </Btn>
               <Btn
                 size="sm"
                 variant="ghost"
                 onClick={copyVoiceMaskCommand}
-               
-                title="复制当前设置对应的 CS2 原生控制台消音指令 (tv_listen_voice_indices)"
+                title={t('detail.copyMuteCmdTip')}
               >
-                复制 CS2 闭麦指令
+                {t('detail.copyMuteCmd')}
               </Btn>
             </div>
           </div>
@@ -726,9 +711,7 @@ export function DemoDetailPage({
       >
         {unsupportedMode ? (
           <div className="muted detail-empty">
-            该模式暂不支持完整分析（检测到 {playerCount} 人阵容，可能为 Rush 等非 5v5 模式）。
-            <br />
-            已隐藏 5v5/MR12 专属的选手统计与回合时间轴。
+            {tf('detail.unsupportedModeDesc', { count: playerCount })}
           </div>
         ) : (
           <div className="tbl-wrap detail-table-wrap">
@@ -737,7 +720,7 @@ export function DemoDetailPage({
               <tr>
                 <th>#</th>
                 <th>{t('detail.players')}</th>
-                <th style={{ textAlign: 'center' }}>麦克风</th>
+                <th style={{ textAlign: 'center' }}>{t('detail.colMic')}</th>
                 <th>{t('detail.hud.rating')}</th>
                 <th>{t('detail.hud.adr')}</th>
                 <th>{t('detail.hud.kast')}</th>
@@ -766,7 +749,7 @@ export function DemoDetailPage({
                       <button
                         type="button"
                         className="player-name-btn"
-                        aria-label={`查看 ${p.name} 详情`}
+                        aria-label={tf('detail.viewPlayerAria', { name: p.name })}
                         onClick={(e) => {
                           e.stopPropagation()
                           setPlayer(p)
@@ -791,18 +774,30 @@ export function DemoDetailPage({
                         disabled={!slotKnown && !muted}
                         title={
                           !slotKnown
-                            ? '槽位未知，无法自动闭麦'
+                            ? t('detail.slotUnknownTip')
                             : muted
-                              ? `点击恢复 ${p.name} 开麦${typeof p.slot === 'number' ? ` (底层槽位: Slot ${p.slot})` : ''}`
-                              : `点击静音 ${p.name}${typeof p.slot === 'number' ? ` (底层槽位: Slot ${p.slot})` : ''}`
+                              ? tf('detail.clickUnmutePlayer', {
+                                  name: p.name,
+                                  slot: typeof p.slot === 'number' ? ` (Slot ${p.slot})` : ''
+                                })
+                              : tf('detail.clickMutePlayer', {
+                                  name: p.name,
+                                  slot: typeof p.slot === 'number' ? ` (Slot ${p.slot})` : ''
+                                })
                         }
                       >
                         {muted ? <IcMicOff size={12} /> : <IcMic size={12} />}
-                        <span>{!slotKnown ? '槽位未知' : muted ? '已静音' : '开麦'}</span>
+                        <span>
+                          {!slotKnown
+                            ? t('detail.slotUnknownShort')
+                            : muted
+                              ? t('detail.micMutedShort')
+                              : t('detail.micOpenShort')}
+                        </span>
                       </button>
                       {!slotKnown && (
                         <div className="detail-slot-warn">
-                          槽位未知，无法自动闭麦
+                          {t('detail.slotUnknownTip')}
                         </div>
                       )}
                     </td>
@@ -820,7 +815,10 @@ export function DemoDetailPage({
                     <td className="num">{p.firstKills !== undefined ? `${p.firstKills}/${p.firstDeaths ?? 0}` : '—'}</td>
                     <td
                       className="num"
-                      title={`总道具伤害: ${p.utilityDamage ?? 0} · 局均: ${p.utilityDamagePerRound ?? 0}`}
+                      title={tf('detail.utilDamageTip', {
+                        total: p.utilityDamage ?? 0,
+                        avg: p.utilityDamagePerRound ?? 0
+                      })}
                     >
                       {p.utilityDamage ?? 0}
                     </td>
@@ -836,7 +834,114 @@ export function DemoDetailPage({
       </Panel>
 
       {/* 回合简报 */}
-      {round && <RoundStrip round={round} tickRate={meta.tickRate ?? 64} onJump={jump} />}
+      {round && (
+        <RoundStrip
+          round={round}
+          tickRate={meta.tickRate ?? 64}
+          onJump={jump}
+          onBookmark={() =>
+            void addBookmark({
+              tick: round.startTick,
+              timeSec: round.startTick / (meta.tickRate ?? 64),
+              roundNum: round.roundNum,
+              tag: 'tactic',
+              label: `${tf('detail.roundLabel', { r: round.roundNum })} (${round.winner})`
+            })
+          }
+        />
+      )}
+
+      {/* 精彩瞬间书签 / 待剪辑清单 */}
+      <Panel
+        className="detail-bookmarks-panel"
+        hd={
+          <div className="flex between" style={{ alignItems: 'center', width: '100%', gap: 8, flexWrap: 'wrap' }}>
+            <div className="flex" style={{ alignItems: 'center', gap: 8 }}>
+              <IcBookmark size={13} />
+              <span>{t('bookmarks.title')}</span>
+              <Tag tone="ghost">{bookmarks.length}</Tag>
+            </div>
+            <div className="flex" style={{ alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              {(['all', 'highlight', 'clutch', 'voice', 'mistake', 'tactic'] as const).map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  className={`bm-filter-chip ${bmTagFilter === tag ? 'on' : ''}`}
+                  onClick={() => setBmTagFilter(tag)}
+                >
+                  {tag === 'all' ? t('common.all') : t(`bookmarks.tag.${tag}`)}
+                </button>
+              ))}
+              {bookmarks.length > 0 && (
+                <Btn size="sm" variant="ghost" onClick={copyBookmarkPlaylist}>
+                  {t('bookmarks.copyPlaylist')}
+                </Btn>
+              )}
+            </div>
+          </div>
+        }
+      >
+        <div className="panel-bd detail-bookmarks-body">
+          {bookmarks.length === 0 ? (
+            <div className="muted detail-bookmarks-empty">{t('bookmarks.empty')}</div>
+          ) : (
+            <div className="bm-list">
+              {bookmarks
+                .filter((b) => bmTagFilter === 'all' || b.tag === bmTagFilter)
+                .map((b) => (
+                  <div key={b.id} className="bm-item">
+                    <select
+                      className="bm-tag-select"
+                      aria-label={t('bookmarks.title')}
+                      value={b.tag}
+                      onChange={(e) => void updateBookmark(b.id, { tag: e.target.value as BookmarkTag })}
+                    >
+                      {(['highlight', 'clutch', 'voice', 'mistake', 'tactic', 'note'] as const).map((tg) => (
+                        <option key={tg} value={tg}>
+                          {t(`bookmarks.tag.${tg}`)}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="mono muted bm-time">
+                      {b.roundNum ? `R${b.roundNum} · ` : ''}
+                      {fmtTick(b.tick, meta.tickRate ?? 64)}
+                    </span>
+                    <span className="bm-label" title={b.label}>
+                      {b.label}
+                    </span>
+                    <input
+                      className="input bm-note-input"
+                      placeholder={t('bookmarks.notePlaceholder')}
+                      defaultValue={b.note ?? ''}
+                      onBlur={(e) => {
+                        if (e.target.value !== (b.note ?? '')) {
+                          void updateBookmark(b.id, { note: e.target.value })
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn jump"
+                      title={t('transcript.jump')}
+                      onClick={() => jump(Math.max(0, b.tick - Math.round((meta.tickRate ?? 64) * 4)))}
+                    >
+                      <IcJump size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title={t('common.delete')}
+                      aria-label={t('common.delete')}
+                      onClick={() => void removeBookmark(b.id)}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+      </Panel>
 
       {/* 底部两栏：击杀战报 + 局内通信（语音 & 聊天，随选定回合联动） */}
       <div className="grid-2 demo-bottom-grid detail-bottom">
@@ -845,7 +950,7 @@ export function DemoDetailPage({
           className="detail-kill-panel"
           hd={
             <div className="flex" style={{ alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
-              <span>{`${t('detail.killfeed')} · ${selectedRound === 'all' ? t('common.all') : `第 ${selectedRound} 回合`}`}</span>
+              <span>{`${t('detail.killfeed')} · ${selectedRound === 'all' ? t('common.all') : tf('detail.roundLabel', { r: selectedRound })}`}</span>
               {rounds.length > 0 && (
                 <div className="header-steppers">
                   <button
@@ -859,10 +964,10 @@ export function DemoDetailPage({
                         else setSelectedRound('all')
                       }
                     }}
-                    title="切换到上一回合"
+                    title={t('detail.prevRoundTip')}
                   >
                     <IcChevronLeft size={11} />
-                    <span>上一局</span>
+                    <span>{t('detail.prevRound')}</span>
                   </button>
                   <button
                     type="button"
@@ -878,9 +983,9 @@ export function DemoDetailPage({
                         }
                       }
                     }}
-                    title="切换到下一回合"
+                    title={t('detail.nextRoundTip')}
                   >
-                    <span>下一局</span>
+                    <span>{t('detail.nextRound')}</span>
                     <IcChevronRight size={11} />
                   </button>
                 </div>
@@ -905,12 +1010,24 @@ export function DemoDetailPage({
                     tickRate={meta.tickRate ?? 64}
                     roundStartTick={roundObj?.startTick}
                     onJump={jump}
+                    onBookmark={() =>
+                      void addBookmark({
+                        tick: k.tick,
+                        timeSec: k.timeSec,
+                        roundNum: k.roundNum,
+                        tag: 'highlight',
+                        label: `${k.attackerName ?? '—'} [${k.weapon}] ${k.victimName ?? '—'}`,
+                        playerName: k.attackerName
+                      })
+                    }
                   />
                 )
               })}
               {sortedKills.length === 0 && (
                 <div className="muted detail-empty">
-                  {selectedRound === 'all' ? '暂无击杀记录' : `第 ${selectedRound} 回合暂无击杀`}
+                  {selectedRound === 'all'
+                    ? t('detail.noKillsAll')
+                    : tf('detail.noKillsRound', { r: selectedRound })}
                 </div>
               )}
             </div>
@@ -922,7 +1039,7 @@ export function DemoDetailPage({
           className="detail-comm-panel"
           hd={
             <div className="flex between" style={{ alignItems: 'center', width: '100%', gap: 8 }}>
-              <div className="seg" role="tablist" aria-label="局内通信">
+              <div className="seg" role="tablist" aria-label={t('detail.commsAria')}>
                 <button
                   type="button"
                   id="detail-tab-voice"
@@ -934,7 +1051,7 @@ export function DemoDetailPage({
                   style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
                 >
                   <IcMic size={12} />
-                  <span>队内语音</span>
+                  <span>{t('detail.tabVoice')}</span>
                   <span className="detail-tab-count">({filteredVoice.length})</span>
                 </button>
                 <button
@@ -948,7 +1065,7 @@ export function DemoDetailPage({
                   style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
                 >
                   <IcChat size={12} />
-                  <span>局内聊天</span>
+                  <span>{t('detail.tabChat')}</span>
                   <span className="detail-tab-count">({filteredChat.length})</span>
                 </button>
               </div>
@@ -956,10 +1073,9 @@ export function DemoDetailPage({
                 size="sm"
                 variant="ghost"
                 onClick={onGoTranscript}
-                title="前往完整转写页查看全部语音并支持搜索"
-               
+                title={t('detail.goTranscriptTip')}
               >
-                <span>转写页</span>
+                <span>{t('detail.goTranscriptBtn')}</span>
                 <span>→</span>
               </Btn>
             </div>
@@ -977,7 +1093,12 @@ export function DemoDetailPage({
               <div style={{ marginBottom: 12, padding: '10px 14px', background: 'var(--bg-2)', border: '1px solid var(--line-1)', borderRadius: 8 }}>
                 <div className="flex" style={{ alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
                   <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-1)' }}>
-                    {progress.message || (progress.stage === 'voice-extract' ? '正在提取语音…' : progress.stage === 'voice-split' ? '正在切分玩家语音…' : '正在识别文字…')}
+                    {progress.message ||
+                      (progress.stage === 'voice-extract'
+                        ? t('detail.stageExtract')
+                        : progress.stage === 'voice-split'
+                          ? t('detail.stageSplit')
+                          : t('detail.stageRecognize'))}
                   </span>
                   <span className="mono muted" style={{ fontSize: 11.5 }}>
                     {progress.total > 0 ? `${progress.done}/${progress.total}` : '…'}
@@ -1012,7 +1133,7 @@ export function DemoDetailPage({
                   {meta.hasVoice ? (
                     <>
                       <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-0)' }}>
-                        检测到本局包含队内语音数据（约 {Math.round(voiceSecs)} 秒）
+                        {tf('detail.voiceDetectedBanner', { sec: Math.round(voiceSecs) })}
                       </div>
                       <div className="flex" style={{ gap: 10, marginTop: 4, flexWrap: 'wrap', justifyContent: 'center' }}>
                         <Btn
@@ -1020,34 +1141,36 @@ export function DemoDetailPage({
                           size="sm"
                           disabled={splitting || transcribing}
                           onClick={runSplit}
-                          title="快速提取并按语音分段（无需 API Key，切完可逐段播放试听）"
+                          title={t('detail.quickSplitTip')}
                           style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 14px' }}
                         >
                           <IcMic size={13} />
-                          <span>{splitting ? '正在切分…' : '快速切分'}</span>
+                          <span>{splitting ? t('detail.quickSplitting') : t('detail.quickSplit')}</span>
                         </Btn>
                         <Btn
                           variant="accent"
                           size="sm"
                           disabled={splitting || transcribing}
                           onClick={runTranscribe}
-                          title="使用 AI 语音转写模型将队内语音转为文字"
+                          title={t('detail.smartTranscribeTip')}
                           style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 14px' }}
                         >
                           <IcTranscript size={13} />
-                          <span>{transcribing ? '正在转写…' : '智能转写'}</span>
+                          <span>{transcribing ? t('detail.smartTranscribing') : t('detail.smartTranscribe')}</span>
                         </Btn>
                       </div>
                     </>
                   ) : (
                     <div className="muted" style={{ fontSize: 12, lineHeight: 1.6 }}>
-                      此 Demo 未录制队内语音（官方比赛 HLTV Demo 或无语音录像通常不包含麦克风音频）
+                      {t('detail.noVoiceRecorded')}
                     </div>
                   )}
                 </div>
               ) : filteredVoice.length === 0 ? (
                 <div className="muted detail-empty">
-                  {selectedRound === 'all' ? '暂无语音记录' : `第 ${selectedRound} 回合暂无说话记录`}
+                  {selectedRound === 'all'
+                    ? t('detail.noVoiceAll')
+                    : tf('detail.noVoiceRound', { r: selectedRound })}
                 </div>
               ) : (
                 <div style={{ maxHeight: 440, overflowY: 'auto' }}>
@@ -1059,7 +1182,10 @@ export function DemoDetailPage({
                         className={`tline ${vMuted ? 'muted-line' : ''}`}
                         role="button"
                         tabIndex={0}
-                        aria-label={`跳转到 ${fmtTick(v.tick, meta.tickRate ?? 64)}，${v.playerName} 的语音`}
+                        aria-label={tf('detail.jumpVoiceAria', {
+                          time: fmtTick(v.tick, meta.tickRate ?? 64),
+                          name: v.playerName
+                        })}
                         onClick={() => jump(v.tick)}
                         onKeyDown={(e) => {
                           if (e.target !== e.currentTarget) return
@@ -1077,7 +1203,11 @@ export function DemoDetailPage({
                           />
                           <span className={`nm ${v.team === 'T' ? 't' : v.team === 'CT' ? 'ct' : ''}`}>
                             {v.playerName}
-                            {vMuted && <span style={{ fontSize: 11.5, color: '#ff453a', marginLeft: 4 }}>(已静音)</span>}
+                            {vMuted && (
+                              <span style={{ fontSize: 11.5, color: '#ff453a', marginLeft: 4 }}>
+                                ({t('ui.mutedSuffix')})
+                              </span>
+                            )}
                           </span>
                           {selectedRound === 'all' && v.roundNum !== undefined && (
                             <Tag tone="ghost" style={{ fontSize: 11.5, padding: '1px 5px' }}>R{v.roundNum}</Tag>
@@ -1086,23 +1216,44 @@ export function DemoDetailPage({
                         <span className={`txt ${vMuted ? 'muted' : ''}`} style={vMuted ? { opacity: 0.6 } : undefined}>
                           {v.text || ''}
                         </span>
-                        <VoicePlayButton
-                          demoId={id}
-                          seg={{ steamId: v.steamId, playerName: v.playerName, startSec: v.timeSec, endSec: v.endSec }}
-                          size={13}
-                        />
-                        <button
-                          type="button"
-                          className="icon-btn jump"
-                          title={t('transcript.jump')}
-                          aria-label={t('transcript.jump')}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            jump(v.tick)
-                          }}
-                        >
-                          <IcJump size={13} />
-                        </button>
+                        <span className="row-actions">
+                          <VoicePlayButton
+                            demoId={id}
+                            seg={{ steamId: v.steamId, playerName: v.playerName, startSec: v.timeSec, endSec: v.endSec }}
+                            size={13}
+                          />
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title={t('bookmarks.addTip')}
+                            aria-label={t('bookmarks.addTip')}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void addBookmark({
+                                tick: v.tick,
+                                timeSec: v.timeSec,
+                                roundNum: v.roundNum,
+                                tag: 'voice',
+                                label: v.text ? `${v.playerName}: ${v.text}` : `${v.playerName} (${t('detail.tabVoice')})`,
+                                playerName: v.playerName
+                              })
+                            }}
+                          >
+                            <IcBookmark size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn jump"
+                            title={t('transcript.jump')}
+                            aria-label={t('transcript.jump')}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              jump(v.tick)
+                            }}
+                          >
+                            <IcJump size={13} />
+                          </button>
+                        </span>
                       </div>
                     )
                   })}
@@ -1112,7 +1263,9 @@ export function DemoDetailPage({
               /* Chat tab */
               filteredChat.length === 0 ? (
                 <div className="muted detail-empty">
-                  {selectedRound === 'all' ? '暂无聊天记录' : `第 ${selectedRound} 回合暂无文字聊天`}
+                  {selectedRound === 'all'
+                    ? t('detail.noChatAll')
+                    : tf('detail.noChatRound', { r: selectedRound })}
                 </div>
               ) : (
                 <div style={{ maxHeight: 440, overflowY: 'auto' }}>
@@ -1122,7 +1275,10 @@ export function DemoDetailPage({
                       className="tline"
                       role="button"
                       tabIndex={0}
-                      aria-label={`跳转到 ${fmtTick(c.tick, meta.tickRate ?? 64)}，${c.playerName} 的聊天`}
+                      aria-label={tf('detail.jumpChatAria', {
+                        time: fmtTick(c.tick, meta.tickRate ?? 64),
+                        name: c.playerName
+                      })}
                       onClick={() => jump(c.tick)}
                       onKeyDown={(e) => {
                         if (e.target !== e.currentTarget) return
@@ -1186,31 +1342,32 @@ export function DemoDetailPage({
 
 /** 击杀标记图标：爆头（CS2经典红骷髅）+ 闪光助攻（闪电）+ 穿烟（烟雾）+ 穿墙（穿透矢量）+ 盲狙（十字准星划线）+ 致盲反杀（高辨识眼睛划线） */
 function KillIcons({ kill }: { kill: KillEvent }) {
+  const t = useTKey()
   return (
     <span className="kill-icons">
       {kill.headshot && (
-        <span title="爆头击杀" className="kill-icon hs">
+        <span title={t('detail.iconHs')} className="kill-icon hs">
           <svg viewBox="0 0 512 512" fill="currentColor">
             <path d="M256 32C150 32 64 118 64 224c0 62 29.6 117.2 75.8 152.2V448c0 17.7 14.3 32 32 32h168.4c17.7 0 32-14.3 32-32v-71.8C418.4 341.2 448 286 448 224 448 118 362 32 256 32zm-64 160c22.1 0 40 17.9 40 40s-17.9 40-40 40-40-17.9-40-40 17.9-40 40-40zm128 0c22.1 0 40 17.9 40 40s-17.9 40-40 40-40-17.9-40-40 17.9-40 40-40zm-96 144h64v32h-64v-32zm-32 48h128v32H192v-32z" />
           </svg>
         </span>
       )}
       {kill.flashAssist && (
-        <span title="闪光助攻" className="kill-icon flash">
+        <span title={t('detail.iconFlash')} className="kill-icon flash">
           <svg viewBox="0 0 24 24" fill="currentColor">
             <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
           </svg>
         </span>
       )}
       {kill.throughSmoke && (
-        <span title="穿烟击杀" className="kill-icon smoke">
+        <span title={t('detail.iconSmoke')} className="kill-icon smoke">
           <svg viewBox="0 0 24 24" fill="currentColor">
             <path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z" />
           </svg>
         </span>
       )}
       {kill.penetrated && (
-        <span title="穿墙击杀" className="kill-icon wallbang">
+        <span title={t('detail.iconWallbang')} className="kill-icon wallbang">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <rect x="10" y="3" width="4" height="18" rx="1" fill="currentColor" fillOpacity="0.3" />
             <line x1="2" y1="12" x2="22" y2="12" strokeWidth="2.2" />
@@ -1219,7 +1376,7 @@ function KillIcons({ kill }: { kill: KillEvent }) {
         </span>
       )}
       {kill.noScope && (
-        <span title="盲狙击杀 (未开镜)" className="kill-icon noscope">
+        <span title={t('detail.iconNoScope')} className="kill-icon noscope">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <circle cx="12" cy="12" r="7.5" />
             <line x1="12" y1="1" x2="12" y2="5.5" />
@@ -1231,7 +1388,7 @@ function KillIcons({ kill }: { kill: KillEvent }) {
         </span>
       )}
       {kill.attackerBlind && (
-        <span title="致盲反杀 (被白状态下击杀)" className="kill-icon blindkill">
+        <span title={t('detail.iconBlindKill')} className="kill-icon blindkill">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
             <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z" fill="currentColor" fillOpacity="0.15" />
             <circle cx="12" cy="12" r="3" fill="currentColor" />
@@ -1315,6 +1472,7 @@ function RoundFilterBar({
   onSelectRound: (r: number | 'all') => void
   allLabel: string
 }) {
+  const t = useTKey()
   const scrollRef = useRef<HTMLDivElement>(null)
   const [canScrollLeft, setCanScrollLeft] = useState(false)
   const [canScrollRight, setCanScrollRight] = useState(false)
@@ -1372,7 +1530,7 @@ function RoundFilterBar({
         className="rf-nav-btn prev"
         disabled={!canScrollLeft}
         onClick={() => scrollStep('left')}
-        title="向左滚动对局"
+        title={t('timeline.scrollLeft')}
       >
         <IcChevronLeft size={12} />
       </button>
@@ -1399,7 +1557,7 @@ function RoundFilterBar({
               type="button"
               className={`rf-item ${selectedRound === r.roundNum ? 'on' : ''}`}
               onClick={() => onSelectRound(r.roundNum)}
-              title={`R${r.roundNum} · ${isWinnerT ? 'T 胜' : isWinnerCT ? 'CT 胜' : ''}`}
+              title={`R${r.roundNum} · ${isWinnerT ? t('timeline.winT') : isWinnerCT ? t('timeline.winCT') : ''}`}
             >
               <span className="rf-num">{r.roundNum}</span>
               {(isWinnerT || isWinnerCT) && (
@@ -1415,7 +1573,7 @@ function RoundFilterBar({
         className="rf-nav-btn next"
         disabled={!canScrollRight}
         onClick={() => scrollStep('right')}
-        title="向右滚动对局"
+        title={t('timeline.scrollRight')}
       >
         <IcChevronRight size={12} />
       </button>
@@ -1459,6 +1617,7 @@ function MatchTimelineBar({
   selectedRound?: number
   onSelectRound: (roundNum: number) => void
 }) {
+  const { t, tf } = useT()
   if (!rounds || rounds.length === 0) return null
 
   // ★CS2 固定 MR12：R1-12 上半场，R13-24 下半场，R25+ 为加时。
@@ -1488,15 +1647,22 @@ function MatchTimelineBar({
 
     const endTypeName = (() => {
       switch (r.endType) {
-        case 'bomb_exploded': return '💥 炸弹爆炸'
-        case 'bomb_defused': return '✂ 成功拆包'
-        case 'elimination': return '💀 全歼对手'
-        case 'timeout': return '⏱ 时间耗尽'
-        default: return '回合胜利'
+        case 'bomb_exploded': return t('timeline.endExploded')
+        case 'bomb_defused': return t('timeline.endDefused')
+        case 'elimination': return t('timeline.endElim')
+        case 'timeout': return t('timeline.endTimeout')
+        default: return t('timeline.endGeneric')
       }
     })()
-    const winTeamName = r.winner === 'T' ? '匪徒(T)' : r.winner === 'CT' ? '警察(CT)' : '未知'
-    const tooltip = `第 ${r.roundNum} 回合 · ${winTeamName} 胜 · ${endTypeName} · ${survivors} 人存活 (歼灭 ${r.kills?.length ?? 0} 人)`
+    const winTeamName =
+      r.winner === 'T' ? t('timeline.teamTFull') : r.winner === 'CT' ? t('timeline.teamCTFull') : t('timeline.teamUnknown')
+    const tooltip = tf('timeline.roundTooltip', {
+      r: r.roundNum,
+      team: winTeamName,
+      end: endTypeName,
+      alive: survivors,
+      kills: r.kills?.length ?? 0
+    })
 
     const showAxisNum = r.roundNum === 1 || r.roundNum % 5 === 0
 
@@ -1554,7 +1720,7 @@ function MatchTimelineBar({
         </div>
 
         {half2.length > 0 && (
-          <div className="halftime-divider" title="半场换边 (Halftime)">
+          <div className="halftime-divider" title={t('timeline.halftime')}>
             <div className="halftime-line" />
             <div className="halftime-tag">HT</div>
           </div>
@@ -1567,7 +1733,7 @@ function MatchTimelineBar({
         )}
 
         {overtime.length > 0 && (
-          <div className="halftime-divider" title="加时赛 (Overtime)">
+          <div className="halftime-divider" title={t('timeline.overtime')}>
             <div className="halftime-line" />
             <div className="halftime-tag">OT</div>
           </div>
@@ -1635,9 +1801,9 @@ function isEnvironmentKill(kill: KillEvent): boolean {
 }
 
 /** 击杀原因标签：环境 > 自杀 > 武器名（65535 边界优先按环境处理）。 */
-function killCauseLabel(kill: KillEvent): string {
-  if (isEnvironmentKill(kill)) return '环境'
-  if (isSuicideKill(kill)) return '自杀'
+function killCauseLabel(kill: KillEvent, envLabel: string, suicideLabel: string): string {
+  if (isEnvironmentKill(kill)) return envLabel
+  if (isSuicideKill(kill)) return suicideLabel
   return displayWeapon(kill.weapon)
 }
 
@@ -1645,14 +1811,16 @@ function KillRow({
   kill,
   tickRate,
   roundStartTick,
-  onJump
+  onJump,
+  onBookmark
 }: {
   kill: KillEvent
   tickRate: number
   roundStartTick?: number
   onJump: (tick: number) => void
+  onBookmark?: () => void
 }) {
-  const t = useTKey()
+  const { t, tf } = useT()
   // ★环境击杀（65535）与自杀分开：环境优先；自杀要求两个 UID 都存在且相等。
   const isEnvironment = isEnvironmentKill(kill)
   const isSuicide = !isEnvironment && isSuicideKill(kill)
@@ -1669,7 +1837,7 @@ function KillRow({
       className="kill-row"
       role="button"
       tabIndex={0}
-      aria-label={`${fmtTick(kill.tick, tickRate)}，跳转到该击杀`}
+      aria-label={tf('detail.jumpKillAria', { time: fmtTick(kill.tick, tickRate) })}
       onClick={handleJump}
       onKeyDown={(e) => {
         if (e.target !== e.currentTarget) return
@@ -1685,7 +1853,7 @@ function KillRow({
         {attackerLabel}
       </span>
       <span className="wp">
-        <span className="wp-name">{killCauseLabel(kill)}</span>
+        <span className="wp-name">{killCauseLabel(kill, t('detail.killEnv'), t('detail.killSuicide'))}</span>
         <KillIcons kill={kill} />
       </span>
       <span
@@ -1695,18 +1863,34 @@ function KillRow({
         {victimLabel}
       </span>
       <span className="rn">R{kill.roundNum}</span>
-      <button
-        type="button"
-        className="icon-btn jump"
-        title={t('transcript.jumpKill')}
-        aria-label={t('transcript.jumpKill')}
-        onClick={(e) => {
-          e.stopPropagation()
-          handleJump()
-        }}
-      >
-        <IcJump size={13} />
-      </button>
+      <span className="row-actions">
+        {onBookmark && (
+          <button
+            type="button"
+            className="icon-btn"
+            title={t('bookmarks.addTip')}
+            aria-label={t('bookmarks.addTip')}
+            onClick={(e) => {
+              e.stopPropagation()
+              onBookmark()
+            }}
+          >
+            <IcBookmark size={13} />
+          </button>
+        )}
+        <button
+          type="button"
+          className="icon-btn jump"
+          title={t('transcript.jumpKill')}
+          aria-label={t('transcript.jumpKill')}
+          onClick={(e) => {
+            e.stopPropagation()
+            handleJump()
+          }}
+        >
+          <IcJump size={13} />
+        </button>
+      </span>
     </div>
   )
 }
@@ -1731,7 +1915,7 @@ function PlayerModal({
   onJump: (tick: number) => void
   onClose: () => void
 }) {
-  const t = useTKey()
+  const { t, tf } = useT()
   const [activeTick, setActiveTick] = useState<number | null>(null)
 
   // 弹窗内按 Esc 关闭，键盘用户无需先移出内容区
@@ -1783,18 +1967,18 @@ function PlayerModal({
                     fontWeight: 500
                   }}
                 >
-                  已静音
+                  {t('ui.mutedSuffix')}
                 </span>
               )}
             </div>
             <div className="pm-sub" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span>{player.team === 'T' ? 'T 队' : player.team === 'CT' ? 'CT 队' : '—'}</span>
+              <span>{player.team === 'T' ? t('detail.teamTShort') : player.team === 'CT' ? t('detail.teamCTShort') : '—'}</span>
               {hasUsableVoiceSlot(player) ? (
                 <span style={{ color: 'var(--text-2)', fontSize: 11.5, fontFamily: 'monospace' }}>
                   CS2 Slot: {player.slot}
                 </span>
               ) : (
-                <span style={{ color: '#ff9f0a', fontSize: 11.5 }}>槽位未知，无法自动闭麦</span>
+                <span style={{ color: '#ff9f0a', fontSize: 11.5 }}>{t('detail.slotUnknownTip')}</span>
               )}
             </div>
           </div>
@@ -1807,18 +1991,30 @@ function PlayerModal({
               disabled={!hasUsableVoiceSlot(player) && !isMuted}
               title={
                 !hasUsableVoiceSlot(player)
-                  ? '槽位未知，无法自动闭麦'
+                  ? t('detail.slotUnknownTip')
                   : isMuted
-                    ? `点击取消静音该选手${typeof player.slot === 'number' ? ` (Slot ${player.slot})` : ''}`
-                    : `点击静音该选手麦克风${typeof player.slot === 'number' ? ` (Slot ${player.slot})` : ''}`
+                    ? tf('detail.clickUnmutePlayer', {
+                        name: player.name,
+                        slot: typeof player.slot === 'number' ? ` (Slot ${player.slot})` : ''
+                      })
+                    : tf('detail.clickMutePlayer', {
+                        name: player.name,
+                        slot: typeof player.slot === 'number' ? ` (Slot ${player.slot})` : ''
+                      })
               }
               style={{ display: 'inline-flex', alignItems: 'center', gap: 5, marginRight: 6 }}
             >
               {isMuted ? <IcMicOff size={13} /> : <IcMic size={13} />}
-              <span>{!hasUsableVoiceSlot(player) ? '槽位未知' : isMuted ? '已静音' : '静音选手'}</span>
+              <span>
+                {!hasUsableVoiceSlot(player)
+                  ? t('detail.slotUnknownShort')
+                  : isMuted
+                    ? t('detail.micMutedShort')
+                    : t('detail.mutePlayerBtn')}
+              </span>
             </Btn>
           )}
-          <Btn variant="ghost" size="sm" onClick={onClose} aria-label="关闭选手详情">
+          <Btn variant="ghost" size="sm" onClick={onClose} aria-label={t('detail.closePlayerModal')}>
             ✕
           </Btn>
         </div>
@@ -1864,7 +2060,7 @@ function PlayerModal({
               {player.utilityDamage ?? 0}
               {player.utilityDamagePerRound !== undefined && (
                 <span className="muted" style={{ fontSize: 11.5, fontWeight: 'normal', marginLeft: 4 }}>
-                  ({player.utilityDamagePerRound}/局)
+                  {tf('detail.utilPerRound', { avg: player.utilityDamagePerRound })}
                 </span>
               )}
             </b>
@@ -1923,7 +2119,7 @@ function PlayerModal({
                   className={`pm-kill ${isJumpActive ? 'active' : ''}`}
                   role="button"
                   tabIndex={0}
-                  aria-label={`${fmtTick(k.tick, tickRate)}，跳转到该击杀`}
+                  aria-label={tf('detail.jumpKillAria', { time: fmtTick(k.tick, tickRate) })}
                   aria-pressed={isJumpActive}
                   onClick={handleJump}
                   onKeyDown={(e) => {
@@ -1934,7 +2130,7 @@ function PlayerModal({
                 >
                   <span className="tm">{fmtTick(k.tick, tickRate)}</span>
                   <span className="wp">
-                    {killCauseLabel(k)}
+                    {killCauseLabel(k, t('detail.killEnv'), t('detail.killSuicide'))}
                     <KillIcons kill={k} />
                   </span>
                   <span className="vic">{k.victimName ?? '—'}</span>
@@ -1963,13 +2159,15 @@ function PlayerModal({
 function RoundStrip({
   round,
   tickRate,
-  onJump
+  onJump,
+  onBookmark
 }: {
   round: RoundInfo
   tickRate: number
   onJump: (tick: number) => void
+  onBookmark?: () => void
 }) {
-  const t = useTKey()
+  const { t, tf } = useT()
   const endLabel = (() => {
     switch (round.endType) {
       case 'bomb_exploded':
@@ -2021,13 +2219,33 @@ function RoundStrip({
         {/* 经济与买枪 */}
         {round.economy && (
           <span className="flex gap-8 detail-round-economy">
-            <span className="tag t" title={`T 消费 $${round.economy.t.spentCash} / 初始 $${round.economy.t.startCash}`}>
+            <span
+              className="tag t"
+              title={tf('detail.econSpentTip', {
+                team: 'T',
+                spent: round.economy.t.spentCash,
+                start: round.economy.t.startCash
+              })}
+            >
               T: {buyTypeLabel(round.economy.t.buyType)} (${round.economy.t.spentCash})
             </span>
-            <span className="tag ct" title={`CT 消费 $${round.economy.ct.spentCash} / 初始 $${round.economy.ct.startCash}`}>
+            <span
+              className="tag ct"
+              title={tf('detail.econSpentTip', {
+                team: 'CT',
+                spent: round.economy.ct.spentCash,
+                start: round.economy.ct.startCash
+              })}
+            >
               CT: {buyTypeLabel(round.economy.ct.buyType)} (${round.economy.ct.spentCash})
             </span>
           </span>
+        )}
+        {onBookmark && (
+          <Btn size="sm" variant="ghost" onClick={onBookmark} title={t('bookmarks.addTip')}>
+            <IcBookmark size={12} />
+            {t('bookmarks.addCurrentRound')}
+          </Btn>
         )}
 
         {round.bombPlantedTick && (

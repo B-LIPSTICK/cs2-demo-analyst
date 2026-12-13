@@ -363,7 +363,8 @@ a:focus-visible,
 
 .page-stage.active {
   display: block;
-  animation: apple-page-in var(--dur-slow) var(--ease-out) both;
+  /* 入场后释放 opacity 合成层，让玻璃继续采样页面下的壁纸。 */
+  animation: apple-page-in var(--dur-slow) var(--ease-out) backwards;
 }
 
 .page-stage-ai.active {
@@ -935,4 +936,326 @@ body,
     --line-2: rgba(255, 255, 255, 0.34);
     --text-2: #b8afa4;
   }
+}
+
+/* ─── 首次上手引导（OnboardingModal） ─────────────────────────────────────── */
+
+.onboarding-box {
+  width: min(600px, calc(100vw - 40px));
+  max-height: calc(100vh - 72px);
+  overflow-y: auto;
+  padding: 26px 28px;
+  border-radius: var(--r-xl);
+  background: var(--glass-raised);
+  border: 1px solid var(--line-2);
+  box-shadow: var(--shadow-2);
+  -webkit-backdrop-filter: blur(28px) saturate(150%);
+  backdrop-filter: blur(28px) saturate(150%);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.onboarding-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.onboarding-kicker {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.onboarding-title {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text-0);
+}
+
+.onboarding-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.onboarding-step {
+  padding: 15px 16px;
+  border-radius: var(--r-md);
+  background: var(--field-bg);
+  border: 1px solid var(--line-1);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+
+.onboarding-step.done {
+  border-color: rgba(48, 209, 88, 0.32);
+}
+
+.onboarding-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.onboarding-step-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-0);
+}
+
+.onboarding-step-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--text-1);
+}
+
+.onboarding-step-status {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-2);
+  word-break: break-all;
+}
+
+.onboarding-notice {
+  padding: 8px 11px;
+  border-radius: var(--r-sm);
+  background: var(--accent-dim);
+  border: 1px solid rgba(10, 132, 255, 0.25);
+  color: var(--text-0);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.onboarding-step-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.onboarding-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+/* ─── 资料库全局拖拽导入浮层 ─────────────────────────────────────────────── */
+
+.drop-overlay {
+  position: fixed;
+  inset: var(--titlebar-h) 0 0 var(--nav-w);
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 10, 12, 0.56);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  backdrop-filter: blur(14px) saturate(140%);
+  pointer-events: none;
+}
+
+:root[data-theme='light'] .drop-overlay {
+  background: rgba(242, 242, 247, 0.72);
+}
+
+.drop-overlay-card {
+  padding: 28px 40px;
+  border-radius: var(--r-xl);
+  background: var(--glass-raised);
+  border: 2px dashed var(--accent);
+  box-shadow: var(--shadow-2);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+  max-width: 440px;
+}
+
+.drop-overlay-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  background: var(--accent-dim);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.drop-overlay-title {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text-0);
+}
+
+.drop-overlay-desc {
+  font-size: 13.5px;
+  color: var(--text-1);
+  line-height: 1.5;
+}
+
+/* ─── 转写页多格式专业导出下拉菜单（SRT / VTT / TXT） ────────────────────── */
+
+.export-menu-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.export-menu {
+  min-width: 236px;
+  padding: 6px;
+  border-radius: var(--r-md);
+  background: var(--glass-toast);
+  border: 1px solid var(--line-2);
+  box-shadow: var(--shadow-2);
+  -webkit-backdrop-filter: blur(24px) saturate(150%);
+  backdrop-filter: blur(24px) saturate(150%);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  justify-self: end;
+  flex: none;
+}
+
+.export-menu button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 9px 11px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-0);
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.export-menu button:hover {
+  background: var(--hover-bg);
+}
+
+.export-menu button strong {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.export-menu button span {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+/* ─── 精彩瞬间书签 / 待剪辑清单（DemoDetailPage） ─────────────────────────── */
+
+.detail-bookmarks-panel {
+  margin-top: 14px;
+}
+
+.detail-bookmarks-body {
+  padding: 12px 14px;
+}
+
+.detail-bookmarks-empty {
+  font-size: 13px;
+  line-height: 1.55;
+  padding: 6px 2px;
+}
+
+.bm-filter-chip {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-1);
+  background: var(--chip-bg);
+  color: var(--text-1);
+  font-size: 12px;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.bm-filter-chip:hover {
+  background: var(--hover-bg);
+  color: var(--text-0);
+}
+
+.bm-filter-chip.on {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.bm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.bm-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--field-bg);
+  border: 1px solid var(--line-0);
+  flex-wrap: wrap;
+}
+
+.bm-tag-select {
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line-1);
+  background: var(--bg-2);
+  color: var(--text-0);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.bm-time {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.bm-label {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-0);
+  flex: 1 1 200px;
+  min-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bm-note-input {
+  flex: 1 1 180px;
+  min-width: 140px;
+  height: 30px !important;
+  font-size: 12.5px !important;
+  padding: 4px 10px !important;
 }

@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   Avatar,
   Btn,
   CustomSelect,
   Empty,
+  IcBookmark,
   IcDownload,
+  IcFolder,
   IcJump,
   IcMic,
   IcMicOff,
@@ -13,11 +16,14 @@ import {
   Tag,
   VoicePlayButton,
   fmtTick,
+  useFloatingPosition,
   useToast
 } from '@/components/ui'
-import { useTKey } from '@/i18n'
+import { useT, useTKey } from '@/i18n'
 import { formatMapName } from '@/utils/format'
-import { computeVoiceMask } from './DemoDetailPage'
+import { playOrJumpDemo } from '@/utils/playback'
+import { buildSrtSubtitles, buildTxtTranscript, buildVttSubtitles } from '@shared/exportFormats'
+import { isPlayerMuted as checkPlayerMuted } from '@shared/voiceMask'
 import type { ChatMessage, DemoDetail, DemoMeta, Settings, VoiceSegment } from '@shared/types'
 
 /** 空状态主按钮：把焦点和点击交给顶部的 Demo 选择器，不引入新的选择逻辑。 */
@@ -36,7 +42,7 @@ export function TranscriptPage({
   navSeq?: number
   onOpenDemo: (id: string) => void
 }) {
-  const t = useTKey()
+  const { t, tf } = useT()
   const toast = useToast()
   const [demos, setDemos] = useState<DemoMeta[]>([])
   const [demoId, setDemoId] = useState<string | undefined>(initialDemoId)
@@ -49,6 +55,12 @@ export function TranscriptPage({
   const [transcribing, setTranscribing] = useState(false)
   const [splitting, setSplitting] = useState(false)
   const [progress, setProgress] = useState<{ stage: string; done: number; total: number; message?: string } | null>(null)
+  const [exportOpen, setExportOpen] = useState(false)
+  const exportWrapRef = useRef<HTMLDivElement>(null)
+  const { coords: exportCoords } = useFloatingPosition(exportWrapRef, exportOpen, {
+    minWidth: 236,
+    defaultMaxHeight: 240
+  })
 
   const [settings, setSettings] = useState<Settings | null>(null)
 
@@ -87,7 +99,7 @@ export function TranscriptPage({
   const mutedSet = useMemo(() => new Set(settings?.overlay?.mutedPlayers ?? []), [settings?.overlay?.mutedPlayers])
 
   const isPlayerMuted = (name: string, steamId?: string) => {
-    return (steamId ? mutedSet.has(steamId) : false) || mutedSet.has(name)
+    return checkPlayerMuted({ name, steamId }, mutedSet)
   }
 
   useEffect(() => {
@@ -253,44 +265,13 @@ export function TranscriptPage({
   }, [detail, players, round, query])
 
   const jump = async (tick: number) => {
-    const jumped = await window.api.live.jumpTick(tick).catch(() => false)
-    if (jumped) {
-      toast.push(t('common.jumpDirectSuccess').replace('{tick}', String(tick)))
-      return
-    }
-    const cmd = `demo_gototick ${tick}`
-    try {
-      await navigator.clipboard.writeText(cmd)
-    } catch {
-      /* ignore */
-    }
-    const status = await window.api.live.getStatus().catch(() => null)
-    if (status?.cs2Running) {
-      toast.push(t('common.jumpCopiedRunning').replace('{cmd}', cmd))
-      return
-    }
-    // CS2 未运行：直接局外一键唤起 CS2 播放并定位
-    if (detail?.meta.path) {
-      const s = await window.api.settings.get()
-      const hudMode = s.cs2?.hudMode ?? 'inject'
-      if (hudMode !== 'off') toast.push(t('detail.voiceHudPreparing'))
-      // 与详情页一致：按静音名单计算 GOTV 语音位掩码，保证各入口启动行为统一
-      const voiceIndices = computeVoiceMask(
-        detail.meta.players ?? [],
-        new Set(s.overlay?.mutedPlayers ?? [])
-      )
-      const r = await window.api.live.launch({
-        playDemoPath: detail.meta.path,
-        hudMode,
-        startTick: tick,
-        tvVoiceIndices: { low: voiceIndices.low, high: voiceIndices.high }
-      })
-      if (r.ok) {
-        toast.push(t('common.jumpLaunched').replace('{tick}', String(tick)))
-        return
-      }
-    }
-    toast.push(t('common.jumpCopied').replace('{cmd}', cmd))
+    await playOrJumpDemo({
+      demoId: detail?.meta.id ?? demoId,
+      demoPath: detail?.meta.path,
+      tick,
+      toast,
+      t
+    })
   }
 
   const togglePlayer = (name: string) => {
@@ -302,23 +283,80 @@ export function TranscriptPage({
     })
   }
 
-  const exportText = () => {
-    const lines = filteredVoice.map(
-      (v) =>
-        `[${fmtTick(v.tick)}] ${v.playerName}: ${v.text}`
-    )
-    if (filteredChat.length) {
-      lines.push('', t('transcript.exportChatHeader'))
-      for (const c of filteredChat) lines.push(`[${fmtTick(c.tick)}] ${c.playerName}: ${c.text}`)
+  useEffect(() => {
+    if (!exportOpen) return
+    const close = () => setExportOpen(false)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExportOpen(false)
     }
-    const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `${detail?.meta.mapName ?? 'demo'}_transcript.txt`
-    a.click()
-    // 延迟释放：部分浏览器/Electron 在 click 同步返回后立刻 revoke 会导致下载被取消
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    document.addEventListener('click', close)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('click', close)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [exportOpen])
+
+  const exportFile = async (kind: 'srt' | 'vtt' | 'txt') => {
+    setExportOpen(false)
+    if (filteredVoice.length === 0 && (kind !== 'txt' || filteredChat.length === 0)) {
+      toast.push(t('export.noSubtitles'), 'warn')
+      return
+    }
+    const base = (detail?.meta.mapName ?? 'demo').replace(/[^A-Za-z0-9_-]+/g, '_')
+    const content =
+      kind === 'srt'
+        ? buildSrtSubtitles(filteredVoice, { includeRound: true })
+        : kind === 'vtt'
+          ? buildVttSubtitles(filteredVoice, { includeRound: true })
+          : buildTxtTranscript(filteredVoice, filteredChat, {
+              chatHeader: t('transcript.exportChatHeader'),
+              tickRate: detail?.meta.tickRate ?? 64
+            })
+    const extMap = {
+      srt: { ext: 'srt', label: 'SubRip Subtitle (*.srt)' },
+      vtt: { ext: 'vtt', label: 'WebVTT Subtitle (*.vtt)' },
+      txt: { ext: 'txt', label: 'Text Transcript (*.txt)' }
+    }
+    const info = extMap[kind]
+    const res = await window.api.app.saveTextFile({
+      defaultName: `${base}_voice.${info.ext}`,
+      content,
+      filters: [{ name: info.label, extensions: [info.ext] }]
+    })
+    if (res.ok && res.path) {
+      toast.push(tf('export.savedToast', { path: res.path }))
+    } else if (!res.canceled && res.error) {
+      toast.push(tf('export.failedToast', { msg: res.error }), 'err')
+    }
+  }
+
+  const openAudioStems = async () => {
+    if (!demoId) return
+    const res = await window.api.voice.revealSplitFolder(demoId)
+    if (res.ok) {
+      toast.push(tf('export.audioFolderOpened', { n: res.count }))
+    } else {
+      toast.push(t('export.noAudioStems'), 'warn')
+    }
+  }
+
+  const bookmarkVoice = async (seg: VoiceSegment) => {
+    if (!demoId) return
+    try {
+      await window.api.bookmarks.add({
+        demoId,
+        tick: seg.tick,
+        timeSec: seg.timeSec,
+        roundNum: seg.roundNum,
+        tag: 'voice',
+        label: seg.text ? `${seg.playerName}: ${seg.text}` : `${seg.playerName} (${t('detail.tabVoice')})`,
+        playerName: seg.playerName
+      })
+      toast.push(t('bookmarks.added'))
+    } catch {
+      toast.push(t('common.error'), 'err')
+    }
   }
 
   const rounds = detail?.rounds ?? []
@@ -395,10 +433,54 @@ export function TranscriptPage({
             <IcMic size={13} />
             {transcribing ? t('library.transcribing') : t('library.transcribe')}
           </Btn>
-          <Btn variant="ghost" onClick={exportText} disabled={filteredVoice.length === 0}>
-            <IcDownload size={13} />
-            {t('transcript.export')}
+          <Btn
+            variant="ghost"
+            onClick={openAudioStems}
+            disabled={!demoId || !demoReady}
+            title={t('export.openAudioFolderTip')}
+          >
+            <IcFolder size={13} />
+            {t('export.openAudioFolder')}
           </Btn>
+          <div className="export-menu-wrap" ref={exportWrapRef} onClick={(e) => e.stopPropagation()}>
+            <Btn
+              variant="ghost"
+              onClick={() => setExportOpen((v) => !v)}
+              disabled={filteredVoice.length === 0 && filteredChat.length === 0}
+              title={t('export.srtTip')}
+            >
+              <IcDownload size={13} />
+              {t('transcript.export')} ▾
+            </Btn>
+            {exportOpen &&
+              createPortal(
+                <div
+                  className="export-menu"
+                  role="menu"
+                  onClick={(e) => e.stopPropagation()}
+                  style={{
+                    position: 'fixed',
+                    left: Math.max(12, Math.min(exportCoords.left, window.innerWidth - 252)),
+                    ...(exportCoords.openUp ? { bottom: exportCoords.bottom } : { top: exportCoords.top }),
+                    zIndex: 99999
+                  }}
+                >
+                  <button type="button" role="menuitem" onClick={() => void exportFile('srt')}>
+                    <strong>{t('export.srtBtn')}</strong>
+                    <span>Premiere / DaVinci / CapCut</span>
+                  </button>
+                  <button type="button" role="menuitem" onClick={() => void exportFile('vtt')}>
+                    <strong>{t('export.vttBtn')}</strong>
+                    <span>WebVTT (&lt;v Speaker&gt;)</span>
+                  </button>
+                  <button type="button" role="menuitem" onClick={() => void exportFile('txt')}>
+                    <strong>{t('export.txtBtn')}</strong>
+                    <span>Time + Tick Log</span>
+                  </button>
+                </div>,
+                document.body
+              )}
+          </div>
         </div>
       </div>
 
@@ -497,17 +579,17 @@ export function TranscriptPage({
               />
             </label>
             <div className="seg transcript-tabs">
-              <span className={`seg-item ${tab === 'voice' ? 'on' : ''}`} onClick={() => setTab('voice')}>
+              <button type="button" className={`seg-item ${tab === 'voice' ? 'on' : ''}`} aria-pressed={tab === 'voice'} onClick={() => setTab('voice')}>
                 <IcMic size={12} />
                 {t('transcript.voice')} · {filteredVoice.length}
-              </span>
-              <span className={`seg-item ${tab === 'chat' ? 'on' : ''}`} onClick={() => setTab('chat')}>
+              </button>
+              <button type="button" className={`seg-item ${tab === 'chat' ? 'on' : ''}`} aria-pressed={tab === 'chat'} onClick={() => setTab('chat')}>
                 {t('transcript.chat')} · {filteredChat.length}
-              </span>
+              </button>
             </div>
           </div>
 
-          <Panel className="transcript-panel" dot hd={`${tab === 'voice' ? t('transcript.voice') : t('transcript.chat')} · ${mapLabel}`}>
+          <Panel className="transcript-panel" hd={`${tab === 'voice' ? t('transcript.voice') : t('transcript.chat')} · ${mapLabel}`}>
             {tab === 'voice' ? (
               filteredVoice.length === 0 ? (
                 <div className="transcript-empty">
@@ -525,6 +607,7 @@ export function TranscriptPage({
                         tickRate={detail.meta.tickRate ?? 64}
                         muted={muted}
                         onJump={jump}
+                        onBookmark={bookmarkVoice}
                         avatar={(detail.meta.players ?? []).find((p) => p.name === v.playerName)?.avatar}
                       />
                     )
@@ -555,6 +638,7 @@ function VoiceRow({
   tickRate,
   muted,
   onJump,
+  onBookmark,
   avatar
 }: {
   demoId: string
@@ -562,6 +646,7 @@ function VoiceRow({
   tickRate: number
   muted?: boolean
   onJump: (tick: number) => void
+  onBookmark?: (seg: VoiceSegment) => void
   avatar?: string
 }) {
   const t = useTKey()
@@ -569,7 +654,7 @@ function VoiceRow({
     <div className={`tline voice-line ${muted ? 'is-muted' : ''}`}>
       <span className="tm">
         {fmtTick(seg.tick, tickRate)}
-        <span className="eng" style={{ marginLeft: 6 }}>
+        <span className="eng">
           {seg.engine === 'cloud' ? t('transcript.cloud') : t('transcript.local')}
         </span>
       </span>
@@ -584,13 +669,26 @@ function VoiceRow({
       <span className={`txt ${seg.text ? '' : 'no-text'} ${muted ? 'is-muted' : ''}`}>
         {seg.text || ''}
       </span>
-      <VoicePlayButton
-        demoId={demoId}
-        seg={{ steamId: seg.steamId, playerName: seg.playerName, startSec: seg.timeSec, endSec: seg.endSec }}
-      />
-      <button className="icon-btn jump" onClick={() => onJump(seg.tick)} title={t('transcript.jump')}>
-        <IcJump size={13} />
-      </button>
+      <span className="row-actions">
+        <VoicePlayButton
+          demoId={demoId}
+          seg={{ steamId: seg.steamId, playerName: seg.playerName, startSec: seg.timeSec, endSec: seg.endSec }}
+        />
+        {onBookmark && (
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => onBookmark(seg)}
+            title={t('bookmarks.addTip')}
+            aria-label={t('bookmarks.addTip')}
+          >
+            <IcBookmark size={13} />
+          </button>
+        )}
+        <button className="icon-btn jump" onClick={() => onJump(seg.tick)} title={t('transcript.jump')} aria-label={t('transcript.jump')}>
+          <IcJump size={13} />
+        </button>
+      </span>
     </div>
   )
 }

@@ -1,34 +1,59 @@
 import logoUrl from '../assets/logo.png'
+import type { ReactNode } from 'react'
+import { BackdropPicker } from './BackdropPicker'
 import { Led, IcGithub } from './ui'
+import type { BackdropState } from '@shared/appearance'
 import type { LiveStatus } from '@shared/types'
-import { useTKey } from '@/i18n'
+import { useTKey, type Lang } from '@/i18n'
 
 export function TitleBar({
+  children,
   status,
   version,
   theme,
+  backdrop,
+  lang,
   maximized,
-  onToggleTheme
+  onToggleTheme,
+  onToggleLang
 }: {
+  children: ReactNode
   status: LiveStatus
   version: string
   theme: 'dark' | 'light'
+  backdrop: BackdropState | null
+  lang: Lang
   maximized: boolean
   onToggleTheme: () => void
+  onToggleLang: () => void
 }) {
   const t = useTKey()
   return (
     <header className="titlebar">
-      <div className="brand">
-        <img src={logoUrl} alt="CS2 Demo Analyst" className="brand-logo" />
-        <div className="wordmark">
+      <button
+        type="button" className="brand"
+        onClick={() => window.api.app.openUrl('https://space.bilibili.com/3632307015518585')}
+        title={`${t('nav.credit')} · ${t('nav.authorTip')}`}
+        aria-label={`Demo Analyst ${version} · ${t('nav.authorTip')}`}
+      >
+        <img src={logoUrl} alt="" className="brand-logo" />
+        <span className="wordmark">
           Demo Analyst
           <span className="ver">{t('titlebar.version')}{version}</span>
-        </div>
-      </div>
-      <div className="spacer" />
+        </span>
+      </button>
+      {children}
       <div className="status-cluster">
         <Led state={status.cs2Running ? 'on' : 'off'} label={t('status.cs2')} />
+        <button
+          type="button"
+          className="lang-pill-btn"
+          onClick={onToggleLang}
+          title={lang === 'zh' ? 'Switch to English' : '切换为中文'}
+          aria-label={lang === 'zh' ? 'Switch to English' : '切换为中文'}
+        >
+          {lang === 'zh' ? 'EN' : '中文'}
+        </button>
         <button
           className="theme-btn"
           onClick={() => window.api.app.openUrl('https://github.com/B-LIPSTICK')}
@@ -37,6 +62,7 @@ export function TitleBar({
         >
           <IcGithub size={15} />
         </button>
+        {backdrop && <BackdropPicker backdrop={backdrop} />}
         <button
           className="theme-btn"
           onClick={onToggleTheme}
@@ -55,7 +81,7 @@ export function TitleBar({
           )}
         </button>
       </div>
-      {/* 窗口控制（右上角） */}
+      {/* 窗口操作独立于导航，不参与拖动。 */}
       <div className="win-btns">
         <button
           className="win-btn min"

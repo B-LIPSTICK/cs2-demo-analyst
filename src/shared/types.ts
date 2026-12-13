@@ -3,6 +3,8 @@
  * IPC 契约与数据模型以本文件为准。
  */
 
+import type { BackdropMode, BackdropState, WallpaperPickResult } from './appearance'
+
 // ─── 资料库 ────────────────────────────────────────────────────────────────
 
 export type DemoStatus = 'pending' | 'scanning' | 'parsing' | 'ready' | 'error'
@@ -209,6 +211,40 @@ export interface Favorite {
   addedAt: number
 }
 
+export type BookmarkTag = 'highlight' | 'clutch' | 'voice' | 'mistake' | 'tactic' | 'note'
+
+export interface DemoBookmark {
+  id: string
+  demoId: string
+  tick: number
+  timeSec: number
+  roundNum?: number
+  tag: BookmarkTag
+  label: string
+  note?: string
+  playerName?: string
+  createdAt: number
+}
+
+export interface ExportFileResult {
+  ok: boolean
+  path?: string
+  canceled?: boolean
+  error?: string
+}
+
+export interface ImportDropResult {
+  addedRoots: string[]
+  importedIds: string[]
+  errors: string[]
+}
+
+export interface VoiceFolderResult {
+  ok: boolean
+  path?: string
+  count: number
+}
+
 // ─── demo 压缩包（zip 直接解析，内部缓存） ──────────────────────────────────
 
 // 见 DemoMeta.containerPath；zip 内的 .dem 由工具解出到 userData 缓存目录解析/播放
@@ -273,8 +309,8 @@ export interface LaunchResult {
   exe?: string
   /** 复制到 CS2 目录后的 demo 文件名（playdemo 注入用） */
   demoFile?: string
-  /** CS2 启动中，demo 将在 VConsole 就绪后自动播放 */
-  starting?: boolean
+  /** 因语音槽位未知而未写入闭麦掩码的选手名（供所有入口统一提示） */
+  unknownMuteSlots?: string[]
 }
 
 // ─── 设置 ──────────────────────────────────────────────────────────────────
@@ -379,6 +415,10 @@ export interface Settings {
   lastPickDir?: string
   ui: {
     theme: 'dark' | 'light'
+    /** 用户选中的背景；缺失时使用 duet，已下架的内置壁纸迁移为纯色。 */
+    backdrop?: BackdropMode
+    /** 是否已完成或跳过首次上手引导 */
+    onboardingDone?: boolean
   }
   asr: {
     engine: AsrEngine
@@ -401,7 +441,8 @@ export interface Settings {
     useToolsMode?: boolean
     /** 用户自定义启动项（空格分隔，如 "-novid"），软件启动 CS2 时自动带上 */
     launchArgs?: string
-    playMode?: 'tools' | 'native'
+    /** 播放模式：已收敛为唯一官方原生回放（历史配置中的 'tools' 会在读取时迁移为 'native'） */
+    playMode?: 'native'
     playResolution?: string
     /** 游戏内语音 HUD 模式（仅 inject / off；addon 已被引擎否决，见 HudMode 注释） */
     hudMode?: HudMode
@@ -441,7 +482,9 @@ export const DEFAULT_SETTINGS: Settings = {
   language: 'zh',
   libraryRoots: [],
   ui: {
-    theme: 'dark'
+    theme: 'dark',
+    backdrop: 'duet',
+    onboardingDone: false
   },
   asr: {
     engine: 'local',
@@ -487,9 +530,16 @@ export interface Api {
     close: () => Promise<void>
     isMaximized: () => Promise<boolean>
   }
+  appearance: {
+    getBackdrop: () => Promise<BackdropState>
+    setBackdrop: (mode: BackdropMode) => Promise<void>
+    pickWallpaper: () => Promise<WallpaperPickResult>
+  }
   settings: {
     get: () => Promise<Settings>
     set: (patch: Partial<Settings>) => Promise<Settings>
+    /** 查询当前系统是否启用本地密钥加密（Windows DPAPI） */
+    encryptionStatus: () => Promise<{ active: boolean }>
   }
   library: {
     list: () => Promise<DemoMeta[]>
@@ -502,12 +552,32 @@ export interface Api {
     parseAll: () => Promise<void>
     detectPlatformRoots: () => Promise<DetectedPlatformRoot[]>
     autoAddPlatformRoots: () => Promise<{ added: DetectedPlatformRoot[]; roots: string[] }>
+    /** 拖拽导入 .dem / .zip 或文件夹 */
+    importPaths: (paths: string[]) => Promise<ImportDropResult>
   }
   favorites: {
     list: () => Promise<Favorite[]>
     add: (id: string) => Promise<Favorite>
     remove: (id: string) => Promise<void>
     reveal: () => Promise<void>
+  }
+  bookmarks: {
+    list: (demoId?: string) => Promise<DemoBookmark[]>
+    add: (item: {
+      demoId: string
+      tick: number
+      timeSec: number
+      roundNum?: number
+      tag: BookmarkTag
+      label: string
+      note?: string
+      playerName?: string
+    }) => Promise<DemoBookmark>
+    update: (
+      id: string,
+      patch: Partial<Pick<DemoBookmark, 'tag' | 'label' | 'note'>>
+    ) => Promise<DemoBookmark | null>
+    remove: (id: string) => Promise<boolean>
   }
   voice: {
     detect: (id: string) => Promise<{ hasVoice: boolean; voiceSec: number }>
@@ -517,6 +587,8 @@ export interface Api {
       demoId: string,
       seg: { steamId?: string; playerName: string; startSec: number; endSec: number }
     ) => Promise<string | null>
+    /** 打开已提取的按选手分轨 WAV 目录（供剪辑软件直接拖入） */
+    revealSplitFolder: (demoId: string) => Promise<VoiceFolderResult>
   }
   asr: {
     transcribe: (id: string, opts?: { players?: string[] }) => Promise<void>
@@ -550,7 +622,7 @@ export interface Api {
     specPrev: () => Promise<boolean>
     specGoto: (userid: number) => Promise<boolean>
     launch: (opts?: {
-      toolsMode?: boolean
+      demoId?: string
       playDemoPath?: string
       hudMode?: HudMode
       muteHudMode?: MuteHudMode
@@ -558,7 +630,6 @@ export interface Api {
       tvVoiceIndices?: { low: number; high: number }
     }) => Promise<LaunchResult>
     setVoiceMask: (mask: { low: number; high: number }) => Promise<{ sent: boolean; cmd: string }>
-    installGsi: () => Promise<string | null>
     locateInstall: () => Promise<string | null>
     /** 只读 Steam 安全自检：gameinfo/备份/本项目 VPK/当前是否纯净 */
     steamSafety: () => Promise<SteamSafetyReport>
@@ -588,6 +659,17 @@ export interface Api {
     openUrl: (url: string) => Promise<void>
     /** 应用数据目录（userData，ErrorBoundary 打开数据目录用） */
     dataDir: () => Promise<string>
+    /** 原生另存为导出文本/字幕/HTML 复盘报告 */
+    saveTextFile: (opts: {
+      defaultName: string
+      content: string
+      filters?: { name: string; extensions: string[] }[]
+      openAfterSave?: boolean
+    }) => Promise<ExportFileResult>
+    /** 一键导出脱敏故障诊断包（自动隐藏全部 API Key） */
+    exportDiagnostics: () => Promise<ExportFileResult>
+    /** 从浏览器拖拽的 File 对象安全解析本地绝对路径（Electron 43 webUtils） */
+    getPathForFile: (file: File) => string
   }
   update: {
     /** 手动/启动检查 GitHub 最新 Release（带 6 小时内存缓存） */
@@ -606,6 +688,7 @@ export type EngineKind = 'csgove' | 'whisper' | 'model-base' | 'model-small' | '
 /** main -> renderer 事件 */
 export type MainEvent =
   | { type: 'window:maximized'; maximized: boolean }
+  | { type: 'appearance:backdrop'; backdrop: BackdropState }
   | { type: 'library:updated'; demos: DemoMeta[] }
   | { type: 'library:item'; id: string; meta: DemoMeta }
   | { type: 'library:progress'; id: string; stage: string; progress: number }

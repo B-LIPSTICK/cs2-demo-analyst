@@ -8,7 +8,8 @@
 *Voice Transcription · Panorama Voice HUD · Lead-In Live Jump · Official Dual-Track Round Timeline · AI Match Post-Mortem*
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2B-blue?logo=windows)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases)
-[![Version](https://img.shields.io/badge/version-v1.0.7-007aff)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/tag/v1.0.7)
+[![Stable](https://img.shields.io/badge/stable-v1.0.7-007aff)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/latest)
+[![Beta](https://img.shields.io/badge/beta-v1.1.0--beta.1-cc7400)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/tag/v1.1.0-beta.1)
 [![Electron](https://img.shields.io/badge/Electron-43.4-47848F?logo=electron)](https://www.electronjs.org/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react)](https://react.dev/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -25,10 +26,14 @@
 
 ### Download & Run
 
-Grab the latest release from the [Releases Page](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases):
+For everyday use, download the [latest stable release](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/latest). To try the new library, bookmarks and offline reports, download [v1.1.0 Beta 1](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/tag/v1.1.0-beta.1) manually. In-app updates only check for stable releases.
 
-- **Portable Green Build (Recommended)**:
-  Download `CS2-Demo-Analyst-1.0.7-win64-portable.zip`, extract to any directory, and double-click `CS2 Demo Analyst.exe` to start immediately. No installation required.
+| Windows x64 beta | Getting started |
+| --- | --- |
+| [Portable ZIP](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.1/CS2-Demo-Analyst-1.1.0-beta.1-win64-portable.zip) | Extract the entire archive into a new folder and run `CS2 Demo Analyst.exe`. |
+| [Installer EXE](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.1/CS2-Demo-Analyst-1.1.0-beta.1-setup.exe) | Follow the installer. You only need one of the two downloads. |
+
+**Before testing**, close the app and back up `%APPDATA%\CS2 Demo Analyst`. Both versions use this directory. You may need to re-enter API keys after rolling back. The beta is unsigned. Verify your download against [SHA256SUMS.txt](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.1/SHA256SUMS.txt).
 
 > **Prerequisite**: demos downloaded from Valve official matchmaking contain no voice data, so no tool can show who is speaking in them — the data simply is not in the file. Voice data ships with demos from third-party platforms such as FACEIT, 5E, and Wanmei.
 
@@ -50,8 +55,9 @@ Grab the latest release from the [Releases Page](https://github.com/B-LIPSTICK/c
 *Pixel-perfect recreation of the official CS:GO / CS2 dual-track timeline (survivor bars, 5 victory icons, half-time side swapping), linked to an interactive kill feed and comprehensive player statistics (Rating, ADR, KAST, Opening Duels).*
 
 ### 2. Demo Library & Smart Multi-Platform Management
-![Demo Library](docs/screenshots/1.0-library.png)
-*Auto-discovery for Wanmei, 5E, and Steam demo folders with high-speed local parsing, date/map/favorite filtering, and batch operations.*
+![v1.1.0 Beta 1 library with sample matches](docs/screenshots/v1.1.0-beta.1/library.png)
+
+Switch between grid and list views, filter by voice, favorites or folder, and search by map, team or file name. The [import prompt](docs/screenshots/v1.1.0-beta.1/empty.png) sits on the left only when your library is empty.
 
 ### 3. In-Game Voice Transcription & Instant Jump
 ![Voice Transcription](docs/screenshots/1.0-transcript.png)
@@ -83,7 +89,7 @@ Grab the latest release from the [Releases Page](https://github.com/B-LIPSTICK/c
 - **Native Team Comm Indicators**:
   - Displays speaking teammates in the bottom-left corner of the game screen during demo playback;
   - Native rounded avatar square + team-colored handle (`color-T` / `color-CT`) + subtle glow;
-  - Packed as a compliant Valve Panorama VPK (`dsh_voice_override.vpk`): **no DLL injection, no memory manipulation, 100% clean and VAC safe**.
+  - The optional Panorama voice HUD is for demo playback only. You can disable it in Settings.
 
 ### 4. AI-Powered Tactical Post-Mortem
 - **Zero-Barrier Provider Support**:
@@ -92,13 +98,9 @@ Grab the latest release from the [Releases Page](https://github.com/B-LIPSTICK/c
   - Every round tag (e.g. `R2`) and timestamp (e.g. `[02:15]`) mentioned by the AI assistant is **instantly clickable to jump in-game**;
   - Built-in prompt enforcement and OpenCC normalization for clean, natural Chinese/English output.
 
-### 5. Minimalist Apple HUD Design System
-- **Seamless Light & Dark Themes**:
-  - **Light Mode**: crisp white tactile cards, subtle grey borders, high-contrast typography, and gentle micro-shadows;
-  - **Dark Mode**: deep near-black glass paneling, hairline strokes, and subtle aurora gradients;
-- **Pure Vector Iconography**:
-  - All crude system emojis removed in favor of bespoke 1.6px stroke SVGs (Radar scanner, Defuse pliers, Timeline marks);
-  - Standardized Secondary tactile button variants for a responsive, desktop-grade feel.
+### 5. Backgrounds and transparency (Beta)
+
+Use the [background picker](docs/screenshots/v1.1.0-beta.1/backgrounds.png) in the top right to adjust transparency, show the desktop, select a solid color or choose your own image. New profiles start with Duet. Duet and Prism ship with the app. Nuke and Office require local CS2 assets.
 
 ### 6. Platform Compatibility & Smart Normalization
 - **Auto-Discovery**: One-click detection for Steam, Wanmei (PW), and 5E platform demo storage folders;
@@ -107,12 +109,10 @@ Grab the latest release from the [Releases Page](https://github.com/B-LIPSTICK/c
 
 ---
 
-## Privacy & Safety Guarantee
+## Privacy and compatibility
 
-- **Local-First Architecture**: Your demo files, kill databases, and audio transcriptions stay strictly on your local disk;
-- **VAC & Account Safety**:
-  - In-game replay communication uses CS2's native console/IPC commands;
-  - The voice HUD utilizes Valve's official Panorama search path priority. **No memory reading, no DLL injection, and no code tampering**.
+- Demos are parsed locally. Cloud transcription and remote AI analysis send audio or match context to your chosen provider. Review player information, voice transcripts and notes before sharing a report.
+- During playback, the voice HUD temporarily changes game resource configuration. After an unexpected exit, run the Steam safety check in Settings. This project is independent of Valve. Game updates can affect compatibility.
 
 ---
 
@@ -120,17 +120,18 @@ Grab the latest release from the [Releases Page](https://github.com/B-LIPSTICK/c
 
 ```bash
 # Clone the repository
-git clone https://github.com/B-LIPSTICK/cs2-demo-analyst.git
+git clone --branch v1.1.0-beta.1 https://github.com/B-LIPSTICK/cs2-demo-analyst.git
 cd cs2-demo-analyst
 
-# Install dependencies
-npm install
+# Install locked dependencies (tested with Node.js 24)
+npm ci
 
 # Start development mode
 npm run dev
 
-# TypeScript type check
+# TypeScript and unit tests
 npm run typecheck
+npm test
 
 # Build and package Windows portable ZIP
 npm run build

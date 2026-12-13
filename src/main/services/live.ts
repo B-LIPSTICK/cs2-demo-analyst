@@ -1,53 +1,66 @@
 /**
- * CS2 回放与进程服务：CS2 进程检测、纯净原生回放（+exec cfg）、游戏内语音 HUD（inject 唯一路径）。
+ * 回放会话（Playback Session）协调模块：
+ *  - 进程检测与被动 VConsole 实时控制台通道（保留看录像时实时静音与跳 tick）
+ *  - 唯一原生回放入口（+exec dsh-play.cfg + 可选 Voice HUD 注入；已退场 -tools 模式，绝不触碰 steam_appid.txt）
+ *  - 串行化会话退出与启动残留清理（守护 gameinfo.gi CRLF 原样还原与暂存副本回收）
  */
 import { execFile, spawn } from 'node:child_process'
 import { promises as fs } from 'node:fs'
-import { basename, dirname, join, parse, resolve } from 'node:path'
-import { shell } from 'electron'
+import { dirname, join, resolve } from 'node:path'
 import type { HudMode, LaunchResult, LiveStatus, MuteHudMode, SteamSafetyReport } from '@shared/types'
-import { extractVoiceIndexCached } from './voiceIndex'
-import { buildVjsResource, buildVoiceDataJs, buildVpk } from './vpk'
-import { demoInjector } from './injector'
-import { DemoPlaybackDataError, stageDemoCopy } from './demoSeal'
-import { VConsoleClient } from './vconsole'
-import {
-  cleanupStagedDemo,
-  pruneStagedDemos,
-  registerStagedDemo,
-  stagingRootsForInstall,
-  STAGED_DEMO_MAX_AGE_MS
-} from './stagedDemos'
+import { deriveMutedSlots, formatVoiceMaskCommand, type VoiceMask } from '../../shared/voiceMask'
+import { DemoPlaybackDataError } from './demoSeal'
+import { DemoStaging, demoStaging, STAGED_DEMO_MAX_AGE_MS } from './demoStaging'
+import { DemoInjector, demoInjector } from './injector'
+import { VConsoleClient, type VConsoleCallbacks } from './vconsole'
+
+export { deriveMutedSlots }
 
 export interface LiveEvents {
   status: (s: LiveStatus) => void
   consoleLine?: (channel: string, text: string) => void
-  gsi?: (s: unknown) => void
 }
 
-/**
- * 从 launch 的 tv_listen_voice_indices 位掩码推导静音槽位。
- * - bit=0 表示静音；bit=1 表示可听。
- * - 只统计 pulsesBySlot 中实际存在的 slot，避免把无关 bit 写进 HUD 数据。
- * - slot 0~31 用低 32 位，slot 32~63 用高 32 位；JS 位运算统一按 uint32 处理。
- */
-export function deriveMutedSlots(
-  pulsesBySlot: Record<string, number[]>,
-  mask?: { low: number; high: number } | null
-): number[] {
-  if (!mask) return []
-  const low = Number.isFinite(Number(mask.low)) ? Number(mask.low) >>> 0 : 0xffffffff
-  const high = Number.isFinite(Number(mask.high)) ? Number(mask.high) >>> 0 : 0xffffffff
-  const result: number[] = []
-  for (const key of Object.keys(pulsesBySlot)) {
-    const slot = Number(key)
-    if (!Number.isInteger(slot) || slot < 0 || slot >= 64) continue
-    const word = slot < 32 ? low : high
-    const bit = slot < 32 ? slot : slot - 32
-    if (((word >>> bit) & 1) === 0) result.push(slot)
-  }
-  result.sort((a, b) => a - b)
-  return result
+export interface LiveConsoleConnection {
+  connect(): void
+  close(): void
+  sendCommand(cmd: string): boolean
+}
+
+export interface LiveRuntimeAdapter {
+  isCs2Running: () => Promise<boolean>
+  locateCs2Install: (preferred?: string) => Promise<string | null>
+  startProcess: (exe: string, args: string[]) => Promise<void>
+  openExternal: (url: string) => Promise<void>
+  createVConsole: (cb: VConsoleCallbacks, host: string, port: number) => LiveConsoleConnection
+  injector: DemoInjector
+  staging: DemoStaging
+  pollIntervalMs: number
+  cleanupInitialDelayMs: number
+  cleanupPollIntervalMs: number
+  cleanupMaxWaitAttempts: number
+}
+
+export interface LaunchPlaybackOptions {
+  playDemoPath?: string
+  hudMode?: HudMode
+  muteHudMode?: MuteHudMode
+  startTick?: number
+  tvVoiceIndices?: VoiceMask
+}
+
+const DEFAULT_RUNTIME: LiveRuntimeAdapter = {
+  isCs2Running,
+  locateCs2Install,
+  startProcess: startReplayProcess,
+  openExternal: openExternalUrl,
+  createVConsole: (cb, host, port) => new VConsoleClient(cb, host, port),
+  injector: demoInjector,
+  staging: demoStaging,
+  pollIntervalMs: 4000,
+  cleanupInitialDelayMs: 5000,
+  cleanupPollIntervalMs: 3000,
+  cleanupMaxWaitAttempts: 30
 }
 
 export class LiveService {
@@ -57,22 +70,20 @@ export class LiveService {
     vconsoleConnected: false,
     gsiActive: false
   }
-  private vc: VConsoleClient | null = null
+  private vc: LiveConsoleConnection | null = null
   private vconsolePort = 29000
-  private pendingPlayDemo: string | null = null
-  private pendingStartTick: number | null = null
-  private pendingTvVoiceIndices: { low: number; high: number } | null = null
   private detectTimer: NodeJS.Timeout | null = null
-  /** 普通模式播放 cfg（dsh-play.cfg）退出后清理定时器 */
-  private playCfgCleanupTimer: NodeJS.Timeout | null = null
-  /** 本次会话中已暂存的 demo 路径（CS2 退出后清理） */
+  private sessionCleanupTimer: NodeJS.Timeout | null = null
   private sessionStagedDemos = new Set<string>()
+  private cleanupLock: Promise<void> = Promise.resolve()
   private events: LiveEvents
+  private runtime: LiveRuntimeAdapter
   private mockCs2 = false
   private installPath?: string
 
-  constructor(events: LiveEvents) {
+  constructor(events: LiveEvents, runtimeOverrides?: Partial<LiveRuntimeAdapter>) {
     this.events = events
+    this.runtime = { ...DEFAULT_RUNTIME, ...runtimeOverrides }
   }
 
   /** 设置用户指定的 CS2 安装路径 */
@@ -90,76 +101,72 @@ export class LiveService {
     }
   }
 
-  /** 设置 VConsole 端口 */
+  /** 设置被动 VConsole 端口 */
   setPorts(vconsolePort?: number, _gsiPort?: number): void {
     if (vconsolePort && vconsolePort > 0) this.vconsolePort = vconsolePort
   }
 
   start(): void {
-    this.detectTimer = setInterval(() => void this.poll(), 4000)
+    if (this.detectTimer) clearInterval(this.detectTimer)
+    this.detectTimer = setInterval(() => void this.poll(), this.runtime.pollIntervalMs)
     void this.poll()
-    // 启动时清理残留注入（上次会话异常退出可能留下 gameinfo.gi SearchPath + VPK）
+    // 启动期唯一清理入口：串行清理异常退出遗留的注入与过期暂存副本
     void this.cleanupStaleInjection()
   }
 
-  /**
-   * 残留注入清理：gameinfo.gi 含本工具注入行但 CS2 未运行 → 恢复。
-   */
-  async cleanupStaleInjection(): Promise<void> {
-    try {
-      const install = await locateCs2Install(this.installPath)
-      if (!install) {
-        if (process.env['DEBUG_LIVE'] === '1') {
-          console.log('[live] 未找到 CS2 安装目录，跳过暂存 demo 清理')
-        }
-        return
-      }
-      const running = await isCs2Running()
-      // 只读自检：gameinfo dsh 行、本项目 VPK、dsh_inject.bak 任一残留都清理。
-      // addon 目录是额外内容，不计入 officialClean，也不会在这里被删除。
-      const safety = await demoInjector.inspect(install)
-      if (!running && !safety.officialClean) {
-        const err = await demoInjector.cleanAll(install)
-        if (process.env['DEBUG_LIVE'] === '1') {
-          console.log(
-            err ? `[live] 清理残留失败：${err}` : '[live] 已清理残留的语音 HUD 注入/备份'
-          )
-        }
-      }
-      // 顺带清理残留播放 cfg
-      await fs.unlink(join(install, 'game', 'csgo', 'cfg', 'dsh-play.cfg')).catch(() => {})
+  /** 串行化所有涉及游戏目录与 gameinfo.gi 的清理操作，杜绝并发读写竞态。 */
+  private withCleanupLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.cleanupLock.then(fn, fn)
+    this.cleanupLock = run.then(
+      () => undefined,
+      () => undefined
+    )
+    return run
+  }
 
-      // 启动时清理超过 7 天的暂存 demo；CS2 运行中不动，避免误删正在播放的文件。
-      if (!running) {
-        const result = await pruneStagedDemos(
-          STAGED_DEMO_MAX_AGE_MS,
-          stagingRootsForInstall(install)
-        )
-        if (
-          process.env['DEBUG_LIVE'] === '1' &&
-          (result.deleted.length > 0 || result.skipped.length > 0)
-        ) {
-          console.log(
-            `[live] 暂存 demo 清理：删除 ${result.deleted.length}，跳过 ${result.skipped.length}`
-          )
+  /** 启动期残留清理：CS2 未运行时恢复注入残留、删掉孤立 dsh-play.cfg 并回收超期暂存。 */
+  async cleanupStaleInjection(): Promise<void> {
+    await this.withCleanupLock(async () => {
+      try {
+        const install = await this.runtime.locateCs2Install(this.installPath)
+        if (!install) return
+        const running = await this.runtime.isCs2Running()
+        if (running) return
+
+        const safety = await this.runtime.injector.inspect(install)
+        if (!safety.officialClean) {
+          const err = await this.runtime.injector.cleanAll(install)
+          if (process.env['DEBUG_LIVE'] === '1') {
+            console.log(
+              err ? `[live] 清理残留失败：${err}` : '[live] 已清理残留的语音 HUD 注入/备份'
+            )
+          }
         }
+        await fs.unlink(join(install, 'game', 'csgo', 'cfg', 'dsh-play.cfg')).catch(() => {})
+        await this.runtime.staging.pruneExpired(install, STAGED_DEMO_MAX_AGE_MS)
+      } catch {
+        /* 清理失败不阻塞启动 */
       }
-    } catch {
-      /* 清理失败不阻塞启动 */
-    }
+    })
   }
 
   stop(): void {
-    if (this.detectTimer) clearInterval(this.detectTimer)
-    if (this.playCfgCleanupTimer) clearTimeout(this.playCfgCleanupTimer)
+    if (this.detectTimer) {
+      clearInterval(this.detectTimer)
+      this.detectTimer = null
+    }
+    if (this.sessionCleanupTimer) {
+      clearTimeout(this.sessionCleanupTimer)
+      this.sessionCleanupTimer = null
+    }
     this.vc?.close()
     this.vc = null
   }
 
-  // ─── 进程检测 ────────────────────────────────────────────────────────────
+  // ─── 进程检测与被动 VConsole 实时通道 ────────────────────────────────────
 
   private async poll(): Promise<void> {
-    const running = this.mockCs2 || (await isCs2Running())
+    const running = this.mockCs2 || (await this.runtime.isCs2Running())
     const changed = running !== this.status.cs2Running
     this.status.cs2Running = running
 
@@ -167,12 +174,10 @@ export class LiveService {
       if (!this.vc && !this.mockCs2) {
         void this.connect()
       }
-    } else {
-      if (this.vc) {
-        this.vc.close()
-        this.vc = null
-        this.status.vconsoleConnected = false
-      }
+    } else if (this.vc) {
+      this.vc.close()
+      this.vc = null
+      this.status.vconsoleConnected = false
     }
 
     if (changed || (running && this.status.vconsoleConnected && this.status.state !== 'live')) {
@@ -180,8 +185,6 @@ export class LiveService {
       this.emitStatus()
     }
   }
-
-  // ─── VConsole 控制台与指令 ───────────────────────────────────────────────
 
   async connect(): Promise<LiveStatus> {
     if (this.vc && this.status.vconsoleConnected) return this.status
@@ -192,7 +195,7 @@ export class LiveService {
     this.status.state = 'connecting'
     this.emitStatus()
 
-    this.vc = new VConsoleClient(
+    this.vc = this.runtime.createVConsole(
       {
         onConnected: () => {
           this.status.vconsoleConnected = true
@@ -202,26 +205,8 @@ export class LiveService {
         },
         onReady: () => {
           if (process.env['DEBUG_LIVE'] === '1') console.log('[live] VConsole ready')
-          if (this.pendingPlayDemo) {
-            const name = this.pendingPlayDemo
-            this.pendingPlayDemo = null
-            if (this.pendingTvVoiceIndices) {
-              const mask = this.pendingTvVoiceIndices
-              this.pendingTvVoiceIndices = null
-              this.vc?.sendCommand(`tv_listen_voice_indices ${mask.low}`)
-              this.vc?.sendCommand(`tv_listen_voice_indices_h ${mask.high}`)
-            }
-            this.vc?.sendCommand(`playdemo ${name}`)
-            if (this.pendingStartTick) {
-              const tick = this.pendingStartTick
-              this.pendingStartTick = null
-              setTimeout(() => {
-                this.vc?.sendCommand(`demo_gototick ${tick}`)
-              }, 600)
-            }
-          }
         },
-        onDisconnected: (_err) => {
+        onDisconnected: () => {
           this.status.vconsoleConnected = false
           this.status.state = this.status.cs2Running ? 'detected' : 'idle'
           this.emitStatus()
@@ -244,8 +229,7 @@ export class LiveService {
 
   jumpTick(tick: number): boolean {
     if (this.vc && this.status.vconsoleConnected) {
-      const t = Math.round(tick)
-      return this.vc.sendCommand(`demo_gototick ${t}`)
+      return this.vc.sendCommand(`demo_gototick ${Math.round(tick)}`)
     }
     return false
   }
@@ -275,11 +259,12 @@ export class LiveService {
   }
 
   /**
-   * 实时设置 CS2 录像回放语音位掩码（GOTV/SourceTV 官方消音指令）：
-   * tv_listen_voice_indices <低32位> ; tv_listen_voice_indices_h <高32位>
+   * 实时下发 CS2 录像回放语音位掩码（看录像时在应用外点静音，游戏内立即生效）：
+   * - 若被动 VConsole 已连接，立即发送 tv_listen_voice_indices / _h；
+   * - 未连接时返回 { sent: false, cmd } 交由调用方自动复制到剪贴板兜底。
    */
   setVoiceMask(low: number, high: number): { sent: boolean; cmd: string } {
-    const cmd = `tv_listen_voice_indices ${low}; tv_listen_voice_indices_h ${high}`
+    const cmd = formatVoiceMaskCommand({ low, high })
     let sent = false
     if (this.vc && this.status.vconsoleConnected) {
       const s1 = this.vc.sendCommand(`tv_listen_voice_indices ${low}`)
@@ -289,223 +274,108 @@ export class LiveService {
     return { sent, cmd }
   }
 
-  /**
-   * 为 VConsole / -tools 模式准备 demo：复制到 game/csgo/ 根目录
-   * （CS2 VConsole 的 playdemo 命令只按文件名加载——须放 game/csgo/ 根目录）。
-   * 返回可注入的文件名；失败返回 null。
-   */
-  private async stageDemoForPlay(demoPath: string, installPath?: string): Promise<string | null> {
-    const install = installPath ?? this.installPath ?? (await locateCs2Install(this.installPath))
-    if (!install) return null
-    const destDir = join(install, 'game', 'csgo')
-    const dest = await stageDemoCopy(demoPath, destDir)
-    await this.registerStagedDemoSafe(dest, demoPath, install)
-    return basename(dest)
-  }
+  // ─── 会话退出清理守护 ────────────────────────────────────────────────────
 
   /**
-   * 为普通模式播放准备 demo：复制到「盘根:\dsh-demo\」目录（5E 同款思路）。
-   * 普通模式 +playdemo 的路径参数不能含空格/非 Latin 字符（真机验证 + cs-dm issue #992），
-   * 返回完整暂存路径；失败返回 null。
-   */
-  private async stageDemoForPlayNoSpace(demoPath: string, installPath?: string): Promise<string | null> {
-    const install = installPath ?? this.installPath ?? (await locateCs2Install(this.installPath))
-    if (!install) return null
-    const dir = join(parse(install).root, 'dsh-demo')
-    await fs.mkdir(dir, { recursive: true })
-    const dest = await stageDemoCopy(demoPath, dir)
-    await this.registerStagedDemoSafe(dest, demoPath, install)
-    return dest
-  }
-
-  /** 登记暂存 demo；清单失败只记日志，不影响播放。 */
-  private async registerStagedDemoSafe(
-    stagedPath: string,
-    sourceDemoPath: string,
-    install: string
-  ): Promise<void> {
-    try {
-      await registerStagedDemo(
-        { path: stagedPath, sourceDemoPath },
-        stagingRootsForInstall(install)
-      )
-    } catch (err) {
-      console.warn('[live] 写入暂存 demo 清单失败', err)
-    }
-  }
-
-  /**
-   * 游戏内语音 HUD 准备（唯一路径）：
-   * 提取语音说话者索引 → 生成会话 VPK（vjs_c 内嵌数据）
-   * → 部署静态 VPK + 会话 VPK + gameinfo.gi SearchPath 注入。
-   */
-  private async prepareVoiceHud(
-    demoPath: string,
-    install: string,
-    tvVoiceIndices?: { low: number; high: number } | null,
-    muteMode: MuteHudMode = 'badge'
-  ): Promise<string | null> {
-    try {
-      // 语音索引按 demo 指纹缓存，重复播放 HUD 时优先命中缓存
-      const index = await extractVoiceIndexCached(demoPath)
-      const mutedSlots = deriveMutedSlots(index.pulsesBySlot, tvVoiceIndices)
-      const js = buildVoiceDataJs({
-        voicePacketCount: index.voicePacketCount,
-        pulsesBySlot: index.pulsesBySlot,
-        players: {},
-        mutedSlots,
-        muteMode
-      })
-      const sessionVpk = Buffer.from(
-        buildVpk([
-          {
-            ext: 'vjs_c',
-            path: 'panorama/scripts/hud',
-            name: 'dsh_voice_data',
-            data: buildVjsResource(js)
-          }
-        ])
-      )
-      const staticVpk = await demoInjector.readStaticVpk()
-      if (!staticVpk) return '游戏内语音 HUD 资源缺失（请重新构建应用）'
-      return await demoInjector.install(install, { staticVpk, sessionVpk })
-    } catch (err) {
-      return `语音索引提取失败: ${err instanceof Error ? err.message : String(err)}`
-    }
-  }
-
-  /**
-   * CS2 退出后自动清理会话残留（dsh-play.cfg + 注入恢复 + steam_appid.txt 及 tool 缓存），
-   * 并删除本次会话暂存的 demo 副本（原始 demo 不在清理范围内）。
+   * CS2 退出后自动清理会话残留（dsh-play.cfg + 注入恢复 + 本次会话暂存副本）。
+   * 绝不触碰 steam_appid.txt、原始录像或第三方 VPK。
    */
   private scheduleSessionCleanup(
     install: string,
     stagedPaths: string[] = [],
     cleanupInjection = false
   ): void {
-    if (this.playCfgCleanupTimer) clearTimeout(this.playCfgCleanupTimer)
+    if (this.sessionCleanupTimer) clearTimeout(this.sessionCleanupTimer)
     for (const stagedPath of stagedPaths) {
       if (stagedPath) this.sessionStagedDemos.add(resolve(stagedPath))
     }
     let seenRunning = false
     let attempts = 0
-    const maxWaitAttempts = 30 // 最多等待约 90 秒供 CS2 启动加载
+    const maxWaitAttempts = this.runtime.cleanupMaxWaitAttempts
 
     const finish = () => {
-      if (cleanupInjection) {
-        // inject 会话才调用 cleanAll（会移除本项目 SearchPath/VPK/备份）。
-        void demoInjector.cleanAll(install).catch(() => {})
-      } else {
-        // 纯原生回放只清理本次播放 cfg 与日志，不触碰 gameinfo.gi。
-        void fs.unlink(join(install, 'game', 'csgo', 'cfg', 'dsh-play.cfg')).catch(() => {})
-        void fs.unlink(join(install, 'game', 'csgo', 'dsh_hud.log')).catch(() => {})
-      }
-      // 暂存 demo 由清单模块按路径安全校验后删除。
-      void this.cleanupSessionStagedDemos(install)
-    }
-
-    const check = () => {
-      attempts++
-      void isCs2Running().then((running) => {
-        if (running) {
-          seenRunning = true
-          this.playCfgCleanupTimer = setTimeout(check, 3000)
-        } else if (seenRunning) {
-          // CS2 曾运行过，现在已完全退出：彻底清理残留并还原官方纯净文件
-          finish()
-        } else if (attempts < maxWaitAttempts) {
-          // CS2 仍在启动初始化过程中，继续等待，绝不在启动阶段过早删除 dsh-play.cfg
-          this.playCfgCleanupTimer = setTimeout(check, 3000)
+      this.sessionCleanupTimer = null
+      void this.withCleanupLock(async () => {
+        if (cleanupInjection) {
+          await this.runtime.injector.cleanAll(install).catch(() => {})
         } else {
-          // 超时（用户取消启动或启动失败），执行保护性清理
-          finish()
+          await fs.unlink(join(install, 'game', 'csgo', 'cfg', 'dsh-play.cfg')).catch(() => {})
+          await fs.unlink(join(install, 'game', 'csgo', 'dsh_hud.log')).catch(() => {})
+        }
+        const paths = [...this.sessionStagedDemos]
+        this.sessionStagedDemos.clear()
+        if (paths.length > 0) {
+          await this.runtime.staging.cleanupSession(paths, install).catch(() => {})
         }
       })
     }
 
-    // 启动 5 秒后开始首次轮询
-    this.playCfgCleanupTimer = setTimeout(check, 5000)
-  }
-
-  /** 清理本次会话登记的暂存 demo（只删清单内、staging 根目录下的副本） */
-  private async cleanupSessionStagedDemos(install: string): Promise<void> {
-    const paths = [...this.sessionStagedDemos]
-    this.sessionStagedDemos.clear()
-    if (paths.length === 0) return
-
-    const roots = stagingRootsForInstall(install)
-    for (const stagedPath of paths) {
-      try {
-        const result = await cleanupStagedDemo(stagedPath, roots)
-        if (process.env['DEBUG_LIVE'] === '1') {
-          if (result.deleted) {
-            console.log(`[live] 已清理暂存 demo：${stagedPath}`)
-          } else {
-            console.log(
-              `[live] 暂存 demo 未删除：${stagedPath}（${result.reason ?? 'unknown'}）`
-            )
-          }
+    const check = () => {
+      attempts++
+      void this.runtime.isCs2Running().then((running) => {
+        if (running) {
+          seenRunning = true
+          this.sessionCleanupTimer = setTimeout(check, this.runtime.cleanupPollIntervalMs)
+        } else if (seenRunning || attempts >= maxWaitAttempts) {
+          finish()
+        } else {
+          this.sessionCleanupTimer = setTimeout(check, this.runtime.cleanupPollIntervalMs)
         }
-      } catch (err) {
-        console.warn('[live] 清理暂存 demo 失败', err)
-      }
+      })
     }
+
+    this.sessionCleanupTimer = setTimeout(check, this.runtime.cleanupInitialDelayMs)
   }
 
-  /** 一键启动/原生回放 */
+  // ─── 唯一原生回放启动入口 ────────────────────────────────────────────────
+
   async launch(
-    opts?: {
-      toolsMode?: boolean
-      playDemoPath?: string
-      hudMode?: HudMode
-      muteHudMode?: MuteHudMode
-      startTick?: number
-      tvVoiceIndices?: { low: number; high: number }
-    },
+    opts?: LaunchPlaybackOptions,
     userArgs?: string,
-    installPath?: string,
-    _display?: { mode?: string; resolution?: string }
+    installPath?: string
   ): Promise<LaunchResult> {
-    const toolsMode = opts?.toolsMode ?? false
     const demoPath = opts?.playDemoPath
     const hudMode: HudMode = opts?.hudMode ?? 'inject'
     const muteHudMode: MuteHudMode = opts?.muteHudMode === 'hide' ? 'hide' : 'badge'
-    const hudEnabled = hudMode !== 'off'
-    const startTick = typeof opts?.startTick === 'number' && opts.startTick > 0 ? opts.startTick : undefined
+    const startTick =
+      typeof opts?.startTick === 'number' && opts.startTick > 0 ? Math.round(opts.startTick) : undefined
     const extra: string[] = (userArgs ?? '').match(/\S+/g) ?? []
 
     if (demoPath) {
-      const running = await isCs2Running()
-      // ① CS2 正在运行
+      const running = await this.runtime.isCs2Running()
+      // ① CS2 正在运行：仅当被动 VConsole 已连接时支持直接切换 demo
       if (running) {
         if (this.status.vconsoleConnected) {
-          const install = await locateCs2Install(installPath ?? this.installPath)
-          let name: string | null
+          const install = await this.runtime.locateCs2Install(installPath ?? this.installPath)
+          if (!install) {
+            return {
+              ok: false,
+              url: '',
+              error: '无法准备 demo 文件（未找到 CS2 安装目录）。请检查 CS2 安装路径设置。'
+            }
+          }
+          let staged: { path: string; name: string }
           try {
-            name = install ? await this.stageDemoForPlay(demoPath, install) : null
+            staged = await this.runtime.staging.stageForPlayback(demoPath, install, 'csgo-root')
           } catch (err) {
             return demoLaunchFailure('无法准备录像', err)
           }
-          if (name && install) {
-            const stagedPath = join(install, 'game', 'csgo', name)
-            // CS2 已在运行：同样登记会话清理，退出后删除本次暂存副本。
-            this.scheduleSessionCleanup(install, [stagedPath])
-            if (opts?.tvVoiceIndices) {
-              this.sendCommand(`tv_listen_voice_indices ${opts.tvVoiceIndices.low}`)
-              this.sendCommand(`tv_listen_voice_indices_h ${opts.tvVoiceIndices.high}`)
+          this.scheduleSessionCleanup(install, [staged.path], false)
+          if (opts?.tvVoiceIndices) {
+            this.sendCommand(`tv_listen_voice_indices ${opts.tvVoiceIndices.low}`)
+            this.sendCommand(`tv_listen_voice_indices_h ${opts.tvVoiceIndices.high}`)
+          }
+          const sent = this.sendCommand(`playdemo ${staged.name}`)
+          if (sent) {
+            if (startTick) {
+              setTimeout(() => this.sendCommand(`demo_gototick ${startTick}`), 600)
             }
-            const sent = this.sendCommand(`playdemo ${name}`)
-            if (sent) {
-              if (startTick) {
-                setTimeout(() => this.sendCommand(`demo_gototick ${startTick}`), 600)
-              }
-              return { ok: true, url: '', injected: true, demoFile: name }
-            }
+            return { ok: true, url: '', injected: true, demoFile: staged.name }
           }
           return {
             ok: false,
             url: '',
-            error: '无法准备 demo 文件（复制到 CS2 目录失败）。请检查 CS2 安装路径设置。'
+            error: '向 CS2 控制台发送 playdemo 指令失败，请切回游戏手动输入。'
           }
         }
         return {
@@ -515,163 +385,119 @@ export class LiveService {
         }
       }
 
-      // ② CS2 未运行：根据 toolsMode 决定启动方式
-      const install = await locateCs2Install(installPath)
-      if (install) {
-        const exe = join(install, 'game', 'bin', 'win64', 'cs2.exe')
-        let attemptedHud = false
-        let writtenCfg: string | undefined
-        let phase = '无法访问 CS2 程序'
-        try {
-          await fs.access(exe)
-
-          // 2.1 直连跳转模式 (toolsMode)：原生分辨率 + -tools -noassetbrowser，VConsole 远程控制
-          if (toolsMode && !hudEnabled) {
-            phase = '无法准备录像'
-            await demoInjector.cleanAll(install).catch(() => {})
-            const name = await this.stageDemoForPlay(demoPath, install)
-            if (!name) {
-              return {
-                ok: false,
-                url: '',
-                error: '无法准备 demo 文件（复制到 CS2 目录失败）。请检查磁盘空间或 CS2 路径设置。'
-              }
-            }
-            this.pendingPlayDemo = name
-            this.pendingStartTick = startTick ?? null
-            this.pendingTvVoiceIndices = opts?.tvVoiceIndices ?? null
-
-            const args: string[] = ['-tools', '-noassetbrowser', '-novid', ...extra]
-            phase = 'CS2 启动失败'
-            await startReplayProcess(exe, args)
-
-            // 针对 -tools 引擎自动写入的 steam_appid.txt 及时防守清理
-            setTimeout(() => {
-              void fs.unlink(join(install, 'game', 'bin', 'win64', 'steam_appid.txt')).catch(() => {})
-            }, 3000)
-
-            setTimeout(() => void this.connect(), 1500)
-            this.scheduleSessionCleanup(install, [join(install, 'game', 'csgo', name)], true)
-            return { ok: true, url: '', direct: true, exe, demoFile: name, starting: true }
-          }
-
-          // 2.2 普通原生模式 / inject HUD：+exec dsh-play.cfg 秒播
-          phase = '无法准备录像'
-          const staged = await this.stageDemoForPlayNoSpace(demoPath, install)
-          if (!staged) {
-            return {
-              ok: false,
-              url: '',
-              error: '无法准备 demo 文件（写入暂存目录失败）。请检查磁盘空间或 CS2 路径设置。'
-            }
-          }
-          // 启动前只读检查：hudMode=off 时不允许静默带着本项目注入残留启动。
-          // 这里不调用 cleanAll，避免纯原生模式在启动阶段修改 gameinfo.gi。
-          const safety = await demoInjector.inspect(install)
-          if (hudMode !== 'inject' && safety.activeInjection) {
-            return {
-              ok: false,
-              url: '',
-              error:
-                '检测到本项目注入残留（gameinfo.gi SearchPath 或 overrides VPK）。请先在 设置 → Steam 安全自检 执行“一键清理”，再启动。'
-            }
-          }
-          if (hudMode === 'inject') {
-            // 唯一 HUD 路径：部署 VPK + gameinfo.gi SearchPath
-            phase = '语音 HUD 准备失败'
-            attemptedHud = true
-            const err = await this.prepareVoiceHud(
-              demoPath,
-              install,
-              opts?.tvVoiceIndices,
-              muteHudMode
-            )
-            if (err) throw new Error(err)
-          }
-          // 写播放 cfg（完美平台同款原生机制；退出后自动清理）
-          const cfgFile = join(install, 'game', 'csgo', 'cfg', 'dsh-play.cfg')
-          const low = opts?.tvVoiceIndices?.low ?? -1
-          const high = opts?.tvVoiceIndices?.high ?? -1
-          const cfgLines = [
-            'demo_ui_mode 2',
-            'cl_demo_predict 0',
-            `tv_listen_voice_indices ${low}`,
-            `tv_listen_voice_indices_h ${high}`,
-            `playdemo "${staged}"`
-          ]
-          if (startTick) {
-            cfgLines.push(`demo_gototick ${startTick}`)
-            cfgLines.push(`bind "F8" "demo_gototick ${startTick}"`)
-          }
-          phase = '无法写入播放配置'
-          await fs.writeFile(cfgFile, cfgLines.join('\n') + '\n', 'utf-8')
-          writtenCfg = cfgFile
-
-          const tickArgs = startTick ? ['+demo_gototick', String(startTick)] : []
-
-          // 直接启动 cs2.exe 传参（完美/5E同款：cs2.exe 原生接收 +exec 启动参数秒进 Demo）
-          // -insecure 仅影响本次播放会话，不修改任何游戏文件。
-          const hudArgs =
-            hudMode === 'inject' ? ['-insecure', '-consolelog', 'dsh_hud.log'] : []
-          const playArgs: string[] = [
-            ...hudArgs,
-            '+exec',
-            'dsh-play.cfg',
-            '+cl_demo_predict',
-            '0',
-            '-novid',
-            ...tickArgs,
-            ...extra
-          ]
-
-          phase = 'CS2 启动失败'
-          await startReplayProcess(exe, playArgs)
-          this.scheduleSessionCleanup(install, [staged], hudMode === 'inject')
-          return { ok: true, url: '', direct: true, exe, demoFile: staged }
-        } catch (err) {
-          this.pendingPlayDemo = null
-          this.pendingStartTick = null
-          this.pendingTvVoiceIndices = null
-          if (writtenCfg) await fs.unlink(writtenCfg).catch(() => {})
-          const failed = demoLaunchFailure(phase, err)
-          if (attemptedHud) {
-            this.scheduleSessionCleanup(install, [], true)
-            failed.error += '。如有 HUD 残留，请先在设置的 Steam 安全自检中检查。'
-          }
-          return failed
+      // ② CS2 未运行：唯一官方原生回放入口（+exec dsh-play.cfg + 可选 Voice HUD 注入）
+      const install = await this.runtime.locateCs2Install(installPath ?? this.installPath)
+      if (!install) {
+        return {
+          ok: false,
+          url: '',
+          error: '未找到 CS2 安装，录像未启动。请在设置中确认 CS2 安装路径。'
         }
       }
 
-      return { ok: false, url: '', error: '未找到 CS2 安装，录像未启动。请在设置中确认 CS2 安装路径。' }
+      const exe = join(install, 'game', 'bin', 'win64', 'cs2.exe')
+      let attemptedHud = false
+      let writtenCfg: string | undefined
+      let stagedPath: string | undefined
+      let phase = '无法访问 CS2 程序'
+      try {
+        await fs.access(exe)
+
+        phase = '无法准备录像'
+        const staged = await this.runtime.staging.stageForPlayback(demoPath, install, 'no-space')
+        stagedPath = staged.path
+
+        // 启动前只读检查：纯原生模式（hudMode=off）拒绝带着注入残留静默启动，且不修改 gameinfo.gi
+        const safety = await this.runtime.injector.inspect(install)
+        if (hudMode !== 'inject' && safety.activeInjection) {
+          return {
+            ok: false,
+            url: '',
+            error:
+              '检测到本项目注入残留（gameinfo.gi SearchPath 或 overrides VPK）。请先在 设置 → Steam 安全自检 执行“一键清理”，再启动。'
+          }
+        }
+
+        if (hudMode === 'inject') {
+          phase = '语音 HUD 准备失败'
+          attemptedHud = true
+          const err = await this.runtime.injector.prepareVoiceHudSession(install, {
+            demoPath,
+            tvVoiceIndices: opts?.tvVoiceIndices,
+            muteMode: muteHudMode
+          })
+          if (err) throw new Error(err)
+        }
+
+        const cfgFile = join(install, 'game', 'csgo', 'cfg', 'dsh-play.cfg')
+        const low = opts?.tvVoiceIndices?.low ?? -1
+        const high = opts?.tvVoiceIndices?.high ?? -1
+        const cfgLines = [
+          'demo_ui_mode 2',
+          'cl_demo_predict 0',
+          `tv_listen_voice_indices ${low}`,
+          `tv_listen_voice_indices_h ${high}`,
+          `playdemo "${staged.path}"`
+        ]
+        if (startTick) {
+          cfgLines.push(`demo_gototick ${startTick}`)
+          cfgLines.push(`bind "F8" "demo_gototick ${startTick}"`)
+        }
+        phase = '无法写入播放配置'
+        await fs.writeFile(cfgFile, cfgLines.join('\n') + '\n', 'utf-8')
+        writtenCfg = cfgFile
+
+        const tickArgs = startTick ? ['+demo_gototick', String(startTick)] : []
+        // -insecure 仅作用于本次播放进程，不修改任何游戏文件。
+        const hudArgs = hudMode === 'inject' ? ['-insecure', '-consolelog', 'dsh_hud.log'] : []
+        const playArgs: string[] = [
+          ...hudArgs,
+          '+exec',
+          'dsh-play.cfg',
+          '+cl_demo_predict',
+          '0',
+          '-novid',
+          ...tickArgs,
+          ...extra
+        ]
+
+        phase = 'CS2 启动失败'
+        await this.runtime.startProcess(exe, playArgs)
+        this.scheduleSessionCleanup(install, [staged.path], hudMode === 'inject')
+        return { ok: true, url: '', direct: true, exe, demoFile: staged.path }
+      } catch (err) {
+        if (writtenCfg) await fs.unlink(writtenCfg).catch(() => {})
+        const failed = demoLaunchFailure(phase, err)
+        // 启动失败且 CS2 未运行时立即事务化回滚注入与新暂存，避免残留等待 90 秒
+        if (attemptedHud || stagedPath) {
+          const cs2Up = await this.runtime.isCs2Running().catch(() => false)
+          if (!cs2Up) {
+            const cleanErr = await this.withCleanupLock(async () => {
+              const errMsg = attemptedHud ? await this.runtime.injector.cleanAll(install) : null
+              if (stagedPath) {
+                await this.runtime.staging.cleanupSession([stagedPath], install).catch(() => {})
+              }
+              return errMsg
+            })
+            if (cleanErr) {
+              failed.error += '。自动清理 HUD 残留未完全成功，请先在设置的 Steam 安全自检中检查。'
+            }
+          } else if (attemptedHud) {
+            this.scheduleSessionCleanup(install, stagedPath ? [stagedPath] : [], true)
+            failed.error += '。如有 HUD 残留，请先在设置的 Steam 安全自检中检查。'
+          }
+        }
+        return failed
+      }
     }
 
     // ③ 无 Demo 时直接启动 CS2（设置页测试启动）
-    const install = await locateCs2Install(installPath)
+    const install = await this.runtime.locateCs2Install(installPath ?? this.installPath)
     if (install) {
       const exe = join(install, 'game', 'bin', 'win64', 'cs2.exe')
       try {
         await fs.access(exe)
-        if (toolsMode) {
-          await demoInjector.cleanAll(install).catch(() => {})
-          const args: string[] = ['-tools', '-noassetbrowser', '-novid', ...extra]
-          const child = spawn(exe, args, {
-            cwd: dirname(exe),
-            detached: true,
-            stdio: 'ignore',
-            windowsHide: false
-          })
-          child.on('error', () => {})
-          child.unref()
-          setTimeout(() => {
-            void fs.unlink(join(install, 'game', 'bin', 'win64', 'steam_appid.txt')).catch(() => {})
-          }, 3000)
-          setTimeout(() => void this.connect(), 1500)
-          this.scheduleSessionCleanup(install, [], true)
-          return { ok: true, url: '', direct: true, exe }
-        }
-
-        // 原生启动不修改游戏文件；若检测到本项目注入残留，明确提示用户先清理。
-        const safety = await demoInjector.inspect(install)
+        const safety = await this.runtime.injector.inspect(install)
         if (safety.activeInjection) {
           return {
             ok: false,
@@ -681,45 +507,35 @@ export class LiveService {
           }
         }
         const args: string[] = ['-novid', ...extra]
-        const child = spawn(exe, args, {
-          cwd: dirname(exe),
-          detached: true,
-          stdio: 'ignore',
-          windowsHide: false
-        })
-        child.on('error', () => {})
-        child.unref()
+        await this.runtime.startProcess(exe, args)
         this.scheduleSessionCleanup(install, [], false)
         return { ok: true, url: '', direct: true, exe }
-      } catch {
-        /* noop */
+      } catch (err) {
+        return demoLaunchFailure('CS2 启动失败', err)
       }
     }
 
-    const fallbackTools = toolsMode ? '-tools -noassetbrowser ' : ''
-    const url = `steam://run/730//${fallbackTools}-novid%20${encodeURIComponent(extra.join(' '))}`
+    const url = `steam://run/730//-novid%20${encodeURIComponent(extra.join(' '))}`
+    if (!url.startsWith('steam://run/730/')) {
+      return { ok: false, url: '', error: '非法的 Steam 启动链接' }
+    }
     try {
-      await shell.openExternal(url)
+      await this.runtime.openExternal(url)
       return { ok: true, url }
     } catch (err) {
       return { ok: false, url, error: err instanceof Error ? err.message : String(err) }
     }
   }
 
-  /** 兼容性保留：GSI 已移除 */
-  async installGsi(): Promise<string | null> {
-    return null
-  }
-
   /** 定位 CS2 安装目录 */
   async locateInstall(): Promise<string | null> {
-    return locateCs2Install(this.installPath)
+    return this.runtime.locateCs2Install(this.installPath)
   }
 
-  /** Steam 安全自检（只读）：gameinfo dsh 行、备份、本项目 VPK、官方纯净判定。 */
+  /** Steam 安全自检（只读）：gameinfo dsh 行、换行状态、备份、本项目 VPK、官方纯净判定。 */
   async getSteamSafety(): Promise<SteamSafetyReport> {
-    const running = await isCs2Running()
-    const install = await locateCs2Install(this.installPath)
+    const running = await this.runtime.isCs2Running()
+    const install = await this.runtime.locateCs2Install(this.installPath)
     if (!install) {
       return {
         installPath: null,
@@ -736,7 +552,7 @@ export class LiveService {
       }
     }
     try {
-      const report = await demoInjector.inspect(install)
+      const report = await this.runtime.injector.inspect(install)
       return { ...report, cs2Running: running }
     } catch (err) {
       return {
@@ -760,32 +576,35 @@ export class LiveService {
    * 不覆盖 gameinfo.gi、不删除第三方 VPK、不碰 steam_appid.txt/_toolsettings/pak01/bin。
    */
   async restoreCleanFiles(): Promise<{ ok: boolean; message: string }> {
-    const install = await locateCs2Install(this.installPath)
-    if (!install) {
-      return { ok: false, message: '未找到 CS2 安装目录，请在设置中指定有效路径。' }
-    }
-    const running = await isCs2Running()
-    if (running) {
-      return { ok: false, message: 'CS2 正在运行中，请先退出游戏后再执行清理。' }
-    }
-    const err = await demoInjector.cleanAll(install)
-    if (err) return { ok: false, message: err }
-    const report = await demoInjector.inspect(install)
-    if (report.activeInjection) {
-      return {
-        ok: false,
-        message:
-          '已移除本工具的 SearchPath/VPK/备份，但仍检测到其他注入行；未改动第三方内容，请手动检查 gameinfo.gi。'
+    return this.withCleanupLock(async () => {
+      const install = await this.runtime.locateCs2Install(this.installPath)
+      if (!install) {
+        return { ok: false, message: '未找到 CS2 安装目录，请在设置中指定有效路径。' }
       }
-    }
-    const addonNote = report.addonPresent ? ' addon 目录作为额外内容保留，未改动官方文件。' : ''
-    return {
-      ok: true,
-      message:
-        (report.officialClean
-          ? '已清理本项目注入残留，gameinfo.gi 未覆盖、未改动官方其他内容。'
-          : '已清理本项目 SearchPath/VPK/备份；gameinfo.gi 缺失或其他残留未自动处理。') + addonNote
-    }
+      const running = await this.runtime.isCs2Running()
+      if (running) {
+        return { ok: false, message: 'CS2 正在运行中，请先退出游戏后再执行清理。' }
+      }
+      const err = await this.runtime.injector.cleanAll(install)
+      if (err) return { ok: false, message: err }
+      const report = await this.runtime.injector.inspect(install)
+      if (report.activeInjection) {
+        return {
+          ok: false,
+          message:
+            '已移除本工具的 SearchPath/VPK/备份，但仍检测到其他注入行；未改动第三方内容，请手动检查 gameinfo.gi。'
+        }
+      }
+      const addonNote = report.addonPresent ? ' addon 目录作为额外内容保留，未改动官方文件。' : ''
+      return {
+        ok: true,
+        message:
+          (report.officialClean
+            ? '已清理本项目注入残留，gameinfo.gi 未覆盖、未改动官方其他内容。'
+            : '已清理本项目 SearchPath/VPK/备份；gameinfo.gi 缺失或其他残留未自动处理。') +
+          addonNote
+      }
+    })
   }
 
   getStatus(): LiveStatus {
@@ -797,16 +616,24 @@ export class LiveService {
   }
 }
 
-// ─── 工具 ──────────────────────────────────────────────────────────────────
+// ─── 默认 OS / Steam 运行时工具 ────────────────────────────────────────────
 
 function demoLaunchFailure(phase: string, error: unknown): LaunchResult {
   const detail = error instanceof Error ? error.message : String(error)
-  return { ok: false, url: '', error: error instanceof DemoPlaybackDataError ? detail : `${phase}：${detail}` }
+  return {
+    ok: false,
+    url: '',
+    error: error instanceof DemoPlaybackDataError ? detail : `${phase}：${detail}`
+  }
 }
 
-/** A launched process is not proof that CS2 has loaded the demo. */
 async function startReplayProcess(exe: string, args: string[]): Promise<void> {
-  const child = spawn(exe, args, { cwd: dirname(exe), detached: true, stdio: 'ignore', windowsHide: false })
+  const child = spawn(exe, args, {
+    cwd: dirname(exe),
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: false
+  })
   await new Promise<void>((done, fail) => {
     child.once('spawn', done)
     child.on('error', fail)
@@ -814,10 +641,15 @@ async function startReplayProcess(exe: string, args: string[]): Promise<void> {
   child.unref()
 }
 
+async function openExternalUrl(url: string): Promise<void> {
+  const { shell } = await import('electron')
+  await shell.openExternal(url)
+}
+
 function runCmd(cmd: string, args: string[]): Promise<string> {
-  return new Promise((resolve) => {
+  return new Promise((resolveCmd) => {
     execFile(cmd, args, { windowsHide: true, timeout: 8000 }, (_err, stdout) => {
-      resolve(stdout || '')
+      resolveCmd(stdout || '')
     })
   })
 }
@@ -828,18 +660,12 @@ export async function isCs2Running(): Promise<boolean> {
 }
 
 /**
- * 定位 CS2 安装目录。
- * 优先使用用户指定的路径（设置 → CS2 → 安装路径，验证 game/bin/win64/cs2.exe 存在）；
- * 否则 Steam 注册表 → libraryfolders.vdf 自动检测。
+ * 定位 CS2 安装目录：
+ * 优先使用用户指定路径（验证 game/bin/win64/cs2.exe 存在），否则查询 Steam 注册表与 libraryfolders.vdf。
  */
 export async function locateCs2Install(preferred?: string): Promise<string | null> {
-  // ① 用户指定路径（带容错：可填到 game 目录或根目录，自动补全）
   if (preferred) {
-    const candidates = [
-      preferred,
-      join(preferred, 'game'),
-      join(preferred, '..')
-    ]
+    const candidates = [preferred, join(preferred, 'game'), join(preferred, '..')]
     for (const c of candidates) {
       try {
         const st = await fs.stat(join(c, 'game', 'bin', 'win64', 'cs2.exe'))
@@ -849,12 +675,8 @@ export async function locateCs2Install(preferred?: string): Promise<string | nul
       }
     }
   }
-  // ② Steam 自动检测
   try {
-    const { execFile } = await import('node:child_process')
-    const reg = await new Promise<string>((resolve) => {
-      execFile('reg', ['query', 'HKCU\\Software\\Valve\\Steam', '/v', 'SteamPath'], { windowsHide: true }, (_e, out) => resolve(out))
-    })
+    const reg = await runCmd('reg', ['query', 'HKCU\\Software\\Valve\\Steam', '/v', 'SteamPath'])
     const m = reg.match(/SteamPath\s+REG_SZ\s+(.+)/i)
     if (!m) return null
     const steamPath = m[1].trim()

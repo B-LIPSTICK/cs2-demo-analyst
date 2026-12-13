@@ -245,7 +245,7 @@ export interface WavItem {
   path: string
 }
 
-function voicesDir(demoId: string): string {
+export function voicesDir(demoId: string): string {
   return join(app.getPath('userData'), 'voices', demoId)
 }
 

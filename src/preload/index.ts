@@ -1,7 +1,7 @@
 /**
  * Preload：以 contextBridge 暴露类型化 API（见 @shared/types ApiWithEvents）。
  */
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { ApiWithEvents, HudMode, MainEvent, MainEventType, MuteHudMode, Settings } from '@shared/types'
 
 const api: ApiWithEvents = {
@@ -11,9 +11,15 @@ const api: ApiWithEvents = {
     close: () => ipcRenderer.invoke('window:close'),
     isMaximized: () => ipcRenderer.invoke('window:isMaximized')
   },
+  appearance: {
+    getBackdrop: () => ipcRenderer.invoke('appearance:getBackdrop'),
+    setBackdrop: (mode) => ipcRenderer.invoke('appearance:setBackdrop', mode),
+    pickWallpaper: () => ipcRenderer.invoke('appearance:pickWallpaper')
+  },
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),
-    set: (patch: Partial<Settings>) => ipcRenderer.invoke('settings:set', patch)
+    set: (patch: Partial<Settings>) => ipcRenderer.invoke('settings:set', patch),
+    encryptionStatus: () => ipcRenderer.invoke('settings:encryptionStatus')
   },
   library: {
     list: () => ipcRenderer.invoke('library:list'),
@@ -26,7 +32,8 @@ const api: ApiWithEvents = {
     parse: (id: string, force?: boolean) => ipcRenderer.invoke('library:parse', id, force),
     parseAll: () => ipcRenderer.invoke('library:parseAll'),
     detectPlatformRoots: () => ipcRenderer.invoke('library:detectPlatformRoots'),
-    autoAddPlatformRoots: () => ipcRenderer.invoke('library:autoAddPlatformRoots')
+    autoAddPlatformRoots: () => ipcRenderer.invoke('library:autoAddPlatformRoots'),
+    importPaths: (paths: string[]) => ipcRenderer.invoke('library:importPaths', paths)
   },
   favorites: {
     list: () => ipcRenderer.invoke('favorites:list'),
@@ -34,12 +41,19 @@ const api: ApiWithEvents = {
     remove: (id: string) => ipcRenderer.invoke('favorites:remove', id),
     reveal: () => ipcRenderer.invoke('favorites:reveal')
   },
+  bookmarks: {
+    list: (demoId?: string) => ipcRenderer.invoke('bookmarks:list', demoId),
+    add: (item) => ipcRenderer.invoke('bookmarks:add', item),
+    update: (id, patch) => ipcRenderer.invoke('bookmarks:update', id, patch),
+    remove: (id: string) => ipcRenderer.invoke('bookmarks:remove', id)
+  },
   voice: {
     detect: (id: string) => ipcRenderer.invoke('voice:detect', id),
     extract: (id: string) => ipcRenderer.invoke('voice:extract', id),
     split: (id: string) => ipcRenderer.invoke('voice:split', id),
     play: (demoId: string, seg: { steamId?: string; playerName: string; startSec: number; endSec: number }) =>
-      ipcRenderer.invoke('voice:play', demoId, seg)
+      ipcRenderer.invoke('voice:play', demoId, seg),
+    revealSplitFolder: (demoId: string) => ipcRenderer.invoke('voice:revealSplitFolder', demoId)
   },
   asr: {
     transcribe: (id: string, opts?: { players?: string[] }) =>
@@ -72,7 +86,7 @@ const api: ApiWithEvents = {
     specPrev: () => ipcRenderer.invoke('live:specPrev'),
     specGoto: (userid: number) => ipcRenderer.invoke('live:specGoto', userid),
     launch: (opts?: {
-      toolsMode?: boolean
+      demoId?: string
       playDemoPath?: string
       hudMode?: HudMode
       muteHudMode?: MuteHudMode
@@ -81,7 +95,6 @@ const api: ApiWithEvents = {
     }) => ipcRenderer.invoke('live:launch', opts),
     setVoiceMask: (mask: { low: number; high: number }) =>
       ipcRenderer.invoke('live:setVoiceMask', mask),
-    installGsi: () => ipcRenderer.invoke('live:installGsi'),
     locateInstall: () => ipcRenderer.invoke('live:locateInstall'),
     steamSafety: () => ipcRenderer.invoke('live:steamSafety'),
     restoreCleanFiles: () => ipcRenderer.invoke('live:restoreCleanFiles')
@@ -108,7 +121,16 @@ const api: ApiWithEvents = {
     openFolder: (path: string) => ipcRenderer.invoke('app:openFolder', path),
     pickDirectory: () => ipcRenderer.invoke('app:pickDirectory'),
     openUrl: (url: string) => ipcRenderer.invoke('app:openUrl', url),
-    dataDir: () => ipcRenderer.invoke('app:dataDir')
+    dataDir: () => ipcRenderer.invoke('app:dataDir'),
+    saveTextFile: (opts) => ipcRenderer.invoke('app:saveTextFile', opts),
+    exportDiagnostics: () => ipcRenderer.invoke('app:exportDiagnostics'),
+    getPathForFile: (file: File) => {
+      try {
+        return webUtils.getPathForFile(file)
+      } catch {
+        return ''
+      }
+    }
   },
   update: {
     check: (opts?: { force?: boolean }) => ipcRenderer.invoke('update:check', opts),

@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import AdmZip from 'adm-zip'
 import { downloadWithMirrors, type DownloadProgress } from './download'
 import type { LocalWhisperModel } from '@shared/types'
+import { BRAND } from '@shared/brand'
 
 // v3.1.7 修了 demoinfocs-golang 在新版 CS2 demo 上 sendtables2 解析越界（nextByte:
 // insufficient buffer）导致 split-full 一个 WAV 都产不出的问题；旧版遇到这类 demo 会
@@ -26,13 +27,9 @@ export const MODEL_SIZES: Record<LocalWhisperModel, number> = {
   medium: 1530 * 1024 * 1024
 }
 
-const GH = 'https://github.com'
+const GH = BRAND.githubOrigin
 // 镜像前缀（国内网络可用），主源失败后依次回退
-const MIRRORS = [
-  'https://ghfast.top/https://github.com',
-  'https://gh-proxy.com/https://github.com',
-  'https://mirror.ghproxy.com/https://github.com'
-]
+const MIRRORS = [...BRAND.githubMirrors]
 
 function enginesDir(): string {
   return join(app.getPath('userData'), 'engines')

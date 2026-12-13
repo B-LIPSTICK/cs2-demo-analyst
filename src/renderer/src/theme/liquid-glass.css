@@ -1,0 +1,608 @@
+/* 留白保留原色；导航与工具单独使用玻璃；数据集中在稳定、高对比度的阅读面。 */
+
+:root {
+  --bg-0: #090a0d;
+  --bg-1: rgba(24, 26, 32, 0.62);
+  --bg-2: rgba(32, 35, 42, 0.58);
+  --bg-3: rgba(44, 48, 56, 0.62);
+  --bg-4: rgba(58, 62, 72, 0.68);
+
+  --text-0: #f5f5f7;
+  --text-1: #b8bcc6;
+  --text-2: #a1a7b3;
+
+  --line-0: rgba(255, 255, 255, 0.075);
+  --line-1: rgba(255, 255, 255, 0.13);
+  --line-2: rgba(255, 255, 255, 0.22);
+  --line-3: rgba(255, 255, 255, 0.34);
+
+  --accent: #0a84ff;
+  --accent-strong: #409cff;
+  --accent-dim: rgba(10, 132, 255, 0.18);
+
+  /* 中性烟熏水晶玻璃（无蓝色浑浊感，纯透黑曜银雾） */
+  --lg-surface: rgba(25, 25, 27, 0.94);
+  --lg-surface-raised: rgba(31, 31, 34, 0.97);
+  --lg-surface-popover: rgba(25, 25, 27, 0.88);
+  --lg-chrome: rgba(20, 20, 22, 0.56);
+  --lg-bevel: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  --lg-shadow: 0 12px 32px -22px rgba(0, 0, 0, 0.7);
+  --lg-shadow-hover: 0 16px 36px -22px rgba(0, 0, 0, 0.82);
+  --lg-shadow-float: 0 16px 42px -18px rgba(0, 0, 0, 0.75);
+
+  /* 顶栏上有正文滚过，用更厚的中性底维持白字对比。 */
+  --glass-titlebar: rgba(16, 17, 20, 0.66);
+  --glass-nav: var(--lg-chrome);
+  --glass-panel: rgba(20, 22, 27, 0.52);
+  --glass-raised: rgba(24, 26, 32, 0.62);
+  --glass-toast: rgba(24, 26, 32, 0.88);
+  --field-bg: rgba(255, 255, 255, 0.055);
+  --field-bg-focus: rgba(255, 255, 255, 0.095);
+  --chip-bg: rgba(255, 255, 255, 0.06);
+  --hover-bg: rgba(255, 255, 255, 0.105);
+  --row-hover: rgba(255, 255, 255, 0.05);
+  --seg-bg: rgba(255, 255, 255, 0.055);
+  --seg-on: rgba(255, 255, 255, 0.15);
+}
+
+:root[data-theme='light'] {
+  --bg-0: #eceef2;
+  --bg-1: rgba(255, 255, 255, 0.76);
+  --bg-2: rgba(246, 247, 250, 0.72);
+  --bg-3: rgba(235, 238, 244, 0.76);
+  --bg-4: rgba(224, 228, 236, 0.82);
+
+  --text-0: #111318;
+  --text-1: #484d58;
+  --text-2: #586373;
+
+  --line-0: rgba(15, 23, 42, 0.065);
+  --line-1: rgba(15, 23, 42, 0.105);
+  --line-2: rgba(15, 23, 42, 0.17);
+  --line-3: rgba(15, 23, 42, 0.26);
+
+  --accent: #0071e3;
+  --accent-strong: #0a84ff;
+  --accent-dim: rgba(0, 113, 227, 0.11);
+
+  --lg-surface: rgba(250, 250, 250, 0.95);
+  --lg-surface-raised: rgba(255, 255, 255, 0.98);
+  --lg-surface-popover: rgba(252, 252, 252, 0.9);
+  --lg-chrome: rgba(250, 250, 250, 0.62);
+  --lg-bevel: inset 0 1px 0 rgba(255, 255, 255, 0.87);
+  --lg-shadow: 0 12px 32px -24px rgba(0, 0, 0, 0.22);
+  --lg-shadow-hover: 0 16px 38px -23px rgba(0, 0, 0, 0.3);
+  --lg-shadow-float: 0 16px 42px -18px rgba(0, 0, 0, 0.24);
+
+  --glass-titlebar: rgba(248, 249, 252, 0.74);
+  --glass-nav: var(--lg-chrome);
+  --glass-panel: rgba(255, 255, 255, 0.68);
+  --glass-raised: rgba(255, 255, 255, 0.82);
+  --glass-toast: rgba(255, 255, 255, 0.94);
+  --field-bg: rgba(15, 23, 42, 0.042);
+  --field-bg-focus: rgba(0, 113, 227, 0.075);
+  --chip-bg: rgba(255, 255, 255, 0.62);
+  --hover-bg: rgba(255, 255, 255, 0.86);
+  --row-hover: rgba(15, 23, 42, 0.036);
+  --seg-bg: rgba(15, 23, 42, 0.055);
+  --seg-on: rgba(255, 255, 255, 0.96);
+}
+
+/* ─── 背景素材与可读性遮罩 ──────────────────────────────────────────────── */
+
+:root {
+  --backdrop-picker-fill: #181d26;
+}
+
+:root[data-theme='light'] {
+  --backdrop-picker-fill: #f8fafd;
+}
+
+.lg-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background: var(--bg-0);
+}
+
+.lg-wallpaper {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* 窗口 Alpha 直接露出后方：留白不画任何调色遮罩，也不采集桌面内容。 */
+:root[data-backdrop='system'],
+:root[data-backdrop='system'] body,
+:root[data-backdrop='system'] .lg-backdrop {
+  background: transparent;
+}
+
+:root[data-backdrop='system'] body {
+  /* 不让主题的颜色淡入在切换材质时临时盖住合成层。 */
+  transition-property: color;
+}
+
+.app-loading,
+.app-crash {
+  background: var(--bg-0);
+}
+
+/* ─── 空间壳层：透明画布 + 悬浮极净侧栏 + 晶透标题栏 ───────────────────────── */
+
+.app {
+  position: relative;
+  background: transparent !important;
+}
+
+.app > *:not(.lg-backdrop) {
+  position: relative;
+  z-index: 1;
+}
+
+.app-body,
+.page-scroll {
+  background: transparent !important;
+  animation: none !important;
+}
+
+.titlebar {
+  background: var(--glass-titlebar) !important;
+  -webkit-backdrop-filter: blur(16px) !important;
+  backdrop-filter: blur(16px) !important;
+  border-bottom: 1px solid var(--line-0) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
+}
+
+:root[data-theme='light'] .titlebar {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88) !important;
+}
+
+/* 侧栏后是纯桌面，只有应用内内容才能参与折射。 */
+:root[data-backdrop='system'] :is(.navrail, .transcript-filters, .transcript-toolbar) {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+.lang-pill-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-1);
+  background: var(--chip-bg);
+  color: var(--text-1);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform 100ms ease-out;
+}
+
+.lang-pill-btn:hover {
+  background: var(--hover-bg);
+  border-color: var(--line-2);
+  color: var(--text-0);
+}
+
+.lang-pill-btn:active {
+  transform: scale(0.95);
+}
+
+.theme-btn.backdrop-trigger {
+  -webkit-app-region: no-drag;
+  flex: none;
+  padding: 0;
+}
+
+.backdrop-trigger:focus-visible,
+.backdrop-picker button:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+
+.backdrop-picker {
+  position: fixed;
+  inset: calc(var(--titlebar-h) + 4px) 106px auto auto;
+  width: min(324px, calc(100vw - 32px));
+  max-height: calc(100dvh - var(--titlebar-h) - 14px);
+  margin: 0;
+  padding: 10px;
+  overflow: auto;
+  border: 1px solid var(--line-1);
+  border-radius: 18px;
+  background: rgb(16 16 16 / 72%);
+  color: var(--text-0);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+  box-shadow: var(--lg-bevel), var(--lg-shadow-float);
+  -webkit-app-region: no-drag;
+}
+
+:root[data-theme='light'] .backdrop-picker { background: rgb(255 255 255 / 76%); }
+
+.backdrop-picker h2 {
+  margin: 4px 10px 7px;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.backdrop-picker button {
+  color: var(--text-0);
+  font: 540 14px/1.5 var(--font-body);
+  cursor: pointer;
+}
+
+.backdrop-picker button:disabled {
+  cursor: wait;
+}
+
+.backdrop-source {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  text-align: left;
+}
+
+.backdrop-source svg,
+.backdrop-pick-file svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.backdrop-source-label,
+.backdrop-note {
+  display: block;
+}
+
+.backdrop-note {
+  color: var(--studio-ink-2);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.backdrop-picker > .backdrop-source + .backdrop-source {
+  margin-top: 2px;
+}
+
+.backdrop-picker button:enabled:hover {
+  background: var(--hover-bg);
+}
+
+.backdrop-picker button[aria-pressed='true'] {
+  background: var(--studio-active);
+}
+
+.backdrop-check { margin-left: auto; visibility: hidden; color: var(--studio-blue); }
+.backdrop-source[aria-pressed='true'] .backdrop-check { visibility: visible; }
+
+.backdrop-custom {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line-1);
+}
+
+.backdrop-custom-select {
+  width: 100%;
+}
+
+.backdrop-pick-file {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  width: 100%;
+  padding: 6px 11px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+}
+
+.backdrop-feedback {
+  padding: 6px 8px 0;
+}
+
+/* 悬浮独立毛玻璃导航栏（Apple Tahoe / VisionOS 级中性透明胶囊） */
+.navrail {
+  position: relative;
+  margin: 10px 0 14px 14px !important;
+  padding: 16px 11px 14px !important;
+  border-radius: 22px !important;
+  border: 1px solid var(--line-1) !important;
+  background: var(--glass-nav) !important;
+  -webkit-backdrop-filter: blur(16px) !important;
+  backdrop-filter: blur(16px) !important;
+  box-shadow: var(--lg-bevel), var(--lg-shadow-float) !important;
+  overflow: hidden;
+}
+
+.navrail .nav-item {
+  padding: 0 12px !important;
+  gap: 10px !important;
+  white-space: nowrap !important;
+  border-radius: 13px !important;
+  border: 1px solid transparent !important;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform 120ms var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out) !important;
+}
+
+.navrail .nav-item:hover {
+  background: var(--hover-bg) !important;
+  transform: translateX(2px);
+}
+
+/* 激活态采用真正 Apple 液态玻璃浮起白雾胶囊，而非廉价大蓝块 */
+.navrail .nav-item.active {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.145) 0%,
+    rgba(255, 255, 255, 0.085) 100%
+  ) !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+  color: #ffffff !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 8px 20px -12px rgba(0, 0, 0, 0.65) !important;
+}
+
+.navrail .nav-item.active .ic {
+  color: var(--accent-strong) !important;
+}
+
+:root[data-theme='light'] .navrail .nav-item.active {
+  background: rgba(255, 255, 255, 0.94) !important;
+  border-color: rgba(15, 23, 42, 0.08) !important;
+  color: #111318 !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 6px 16px -10px rgba(15, 23, 42, 0.2) !important;
+}
+
+:root[data-theme='light'] .navrail .nav-item.active .ic {
+  color: #0071e3 !important;
+}
+
+/* 阅读面不再逐卡模糊。文本、战绩表和设置放在稳定底色上。 */
+.panel,
+.onboarding-box,
+.modal {
+  background: var(--lg-surface) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  border: 1px solid var(--line-1) !important;
+  box-shadow: var(--lg-shadow) !important;
+}
+
+.panel.raised,
+.detail-hero,
+.onboarding-box,
+.modal {
+  background: var(--lg-surface-raised) !important;
+}
+
+/* 非纯色背景下，标题和说明共用一块小阅读面，留白不跟着染色。 */
+:root[data-backdrop]:not([data-backdrop='solid']) :is(.page-head > div:first-child:has(> .title), .section-head) {
+  width: fit-content;
+  max-width: 100%;
+  padding-inline: 12px;
+  color: var(--text-0);
+  background: var(--lg-surface);
+  border-radius: 8px;
+  box-decoration-break: clone;
+}
+
+:root[data-backdrop]:not([data-backdrop='solid']) .page-head > div:first-child:has(> .title) {
+  gap: 3px;
+  padding-block: 7px 8px;
+}
+
+:root[data-backdrop]:not([data-backdrop='solid']) .ai-page-subtitle {
+  color: var(--text-1);
+}
+
+:root[data-backdrop]:not([data-backdrop='solid']) .section-head {
+  padding-block: 4px;
+}
+
+:root[data-backdrop]:not([data-backdrop='solid']) .section-head::after {
+  display: none;
+}
+
+/* 锚定的小浮层可以模糊应用内的画面，不让内容表面重复滤镜。 */
+.export-menu,
+.custom-select-menu,
+.card-menu,
+.root-menu,
+.toast {
+  background: var(--lg-surface-popover) !important;
+  -webkit-backdrop-filter: blur(16px) !important;
+  backdrop-filter: blur(16px) !important;
+  border: 1px solid var(--line-2) !important;
+  box-shadow: var(--lg-bevel), var(--lg-shadow-float) !important;
+}
+
+/* ─── 触感液态玻璃按钮与开关 ─────────────────────────────────────────────── */
+
+.btn {
+  border-radius: 12px !important;
+  transition:
+    transform 110ms var(--ease-out),
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out) !important;
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.965) !important;
+}
+
+.btn.primary {
+  background: #0966cf !important;
+  border: 1px solid rgba(255, 255, 255, 0.15) !important;
+  color: #ffffff !important;
+  box-shadow: none !important;
+}
+
+.btn.primary:hover:not(:disabled) {
+  background: #075bb9 !important;
+}
+
+.btn.accent {
+  background: rgba(10, 132, 255, 0.16) !important;
+  border: 1px solid rgba(64, 156, 255, 0.34) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2) !important;
+}
+
+:root[data-theme='light'] .btn.accent {
+  background: rgba(0, 113, 227, 0.1) !important;
+  border-color: rgba(0, 113, 227, 0.26) !important;
+  color: #0058b3 !important;
+}
+
+.btn.secondary,
+.btn.ghost {
+  background: var(--chip-bg) !important;
+  border: 1px solid var(--line-1) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1) !important;
+}
+
+:root[data-theme='light'] .btn.secondary,
+:root[data-theme='light'] .btn.ghost {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92) !important;
+}
+
+.btn.secondary:hover:not(:disabled),
+.btn.ghost:hover:not(:disabled) {
+  background: var(--hover-bg) !important;
+  border-color: var(--line-2) !important;
+}
+
+/* 资料库使用独立列表/封面样式（studio.css），这里不再覆盖。 */
+
+/* ─── 转写页与 AI 页极净液态玻璃精修 ─────────────────────────────────────── */
+
+.transcript-filters,
+.transcript-toolbar {
+  background: var(--lg-chrome) !important;
+  -webkit-backdrop-filter: blur(16px) !important;
+  backdrop-filter: blur(16px) !important;
+  border: 1px solid var(--line-1) !important;
+  box-shadow: var(--lg-bevel), var(--lg-shadow) !important;
+}
+
+/* ─── 浮动控制层：内容从栏下滚过，只有倒角参与折射 ───────────────────────── */
+
+/* 顶栏浮在页面上方：初始位置不变，滚动时卡片和文字从玻璃下穿过。 */
+.app {
+  grid-template-rows: 1fr;
+}
+
+.app-body {
+  height: 100%;
+}
+
+.app > .titlebar {
+  position: fixed;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: var(--titlebar-h);
+  z-index: 40;
+}
+
+.page-scroll {
+  padding-top: var(--titlebar-h);
+}
+
+.app-body > .navrail {
+  margin-top: calc(var(--titlebar-h) + 10px) !important;
+}
+
+/* 系统透明下没有可采样的应用内容，使用略高的中性底保证桌面文字可读。 */
+:root[data-backdrop='system'] {
+  --lg-chrome: rgb(8 8 8 / 64%);
+  --glass-titlebar: rgb(8 8 8 / 68%);
+}
+
+:root[data-theme='light'][data-backdrop='system'] {
+  --lg-chrome: rgb(255 255 255 / 66%);
+  --glass-titlebar: rgb(255 255 255 / 70%);
+}
+
+/* GlassOptics 按元素尺寸生成位移场；未生成时退回普通磨砂。 */
+:root :is(.titlebar, .backdrop-picker),
+:root:not([data-backdrop='system']) :is(.navrail, .transcript-filters, .transcript-toolbar) {
+  -webkit-backdrop-filter: var(--glass-optics, blur(16px) saturate(150%)) !important;
+  backdrop-filter: var(--glass-optics, blur(16px) saturate(150%)) !important;
+}
+
+/* 顶栏底部倒角的方向性高光，对应玻璃在内容上方的厚度。 */
+:root:not([data-backdrop='system']) .titlebar {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.1),
+    0 12px 34px -28px rgba(0, 0, 0, 0.9) !important;
+}
+
+:root[data-theme='light']:not([data-backdrop='system']) .titlebar {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    inset 0 -1px 0 rgba(15, 23, 42, 0.06),
+    0 12px 30px -26px rgba(15, 23, 42, 0.32) !important;
+}
+
+:root:not([data-backdrop='system']) .navrail {
+  --lg-bevel: inset 0 1px 0 rgba(255, 255, 255, 0.3);
+}
+
+/* ─── 响应式与无障碍降级 ─────────────────────────────────────────────────── */
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  :root[data-backdrop='system'] .lg-backdrop,
+  :root[data-backdrop='system'],
+  :root[data-backdrop='system'] body {
+    background: var(--bg-0);
+  }
+
+  :root[data-backdrop] .app :is(.panel, .library-tools, .navrail, .titlebar, .backdrop-picker, .transcript-filters, .transcript-toolbar),
+  .onboarding-box,
+  .export-menu {
+    background: var(--backdrop-picker-fill) !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .lg-wallpaper {
+    display: none;
+  }
+
+  .backdrop-picker button[aria-pressed='true'] {
+    border-color: Highlight;
+  }
+}
