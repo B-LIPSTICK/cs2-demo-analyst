@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type KeyboardEvent as ReactKeyboardEvent
+} from 'react'
 import {
   Avatar,
   Btn,
@@ -13,6 +21,7 @@ import {
   IcJump,
   IcMic,
   IcMicOff,
+  IcSpark,
   IcTranscript,
   Panel,
   Tag,
@@ -23,7 +32,19 @@ import {
   useToast
 } from '@/components/ui'
 import { useT, useTKey } from '@/i18n'
+import { Radar } from 'lucide-react'
+import { ReplayDialog } from '@/components/replay/ReplayDialog'
 import { formatMapName } from '@/utils/format'
+import {
+  createDemoTaskTracker,
+  createInitialDetailViewState,
+  extractKeyMoments,
+  groupPlayersBySide,
+  resolveMatchNavigation,
+  resolveMatchNavKeyAction,
+  type KeyMoment,
+  type SpecialKillTag
+} from '@/utils/demoDetail'
 import {
   copyVoiceMaskCommandToClipboard,
   playOrJumpDemo,
@@ -44,6 +65,7 @@ import type {
   BookmarkTag,
   DemoBookmark,
   DemoDetail,
+  DemoMeta,
   KillEvent,
   PlayerInfo,
   RoundEndType,
@@ -60,109 +82,267 @@ function activateOnKey(e: ReactKeyboardEvent<Element>, action: () => void) {
   }
 }
 
+/** 跨场切页/返回后仍存活的每场后台任务锁与详情访问代数跟踪器（切场不取消后台任务，按 demoId 隔离）。 */
+const detailTasks = createDemoTaskTracker()
+
+function formatDemoNavLabel(demo: DemoMeta): string {
+  const map = formatMapName(demo.mapName)
+  return map ? `${map} · ${demo.fileName}` : demo.fileName
+}
+
 export function DemoDetailPage({
   id,
+  orderedDemos = [],
+  onSelectDemo,
   onBack,
   onGoTranscript
 }: {
   id: string
+  orderedDemos?: readonly DemoMeta[]
+  onSelectDemo?: (id: string) => void
   onBack: () => void
   onGoTranscript: () => void
 }) {
   const { t, tf, lang } = useT()
   const toast = useToast()
+  const tRef = useRef(t)
+  tRef.current = t
+  const toastRef = useRef(toast)
+  toastRef.current = toast
+  const initialView = useMemo(() => createInitialDetailViewState(), [])
+  const pageRef = useRef<HTMLDivElement>(null)
+  const visitGenRef = useRef(0)
+  const manualPollRef = useRef<{
+    interval: ReturnType<typeof setInterval> | null
+    timeout: ReturnType<typeof setTimeout> | null
+  }>({ interval: null, timeout: null })
+
+  const clearManualPoll = useCallback(() => {
+    if (manualPollRef.current.interval) {
+      clearInterval(manualPollRef.current.interval)
+      manualPollRef.current.interval = null
+    }
+    if (manualPollRef.current.timeout) {
+      clearTimeout(manualPollRef.current.timeout)
+      manualPollRef.current.timeout = null
+    }
+  }, [])
+
+  const makeVisitToast = useCallback(
+    (targetId: string, visitGen: number) => ({
+      push: (msg: string, tone?: 'ok' | 'warn' | 'err') => {
+        if (detailTasks.isCurrentVisit(visitGen, targetId)) {
+          toast.push(msg, tone)
+        }
+      }
+    }),
+    [toast]
+  )
+
   const [detail, setDetail] = useState<DemoDetail | null>(null)
-  const [selectedRound, setSelectedRound] = useState<number | 'all'>('all')
-  const [player, setPlayer] = useState<PlayerInfo | null>(null)
+  const [loadingDetail, setLoadingDetail] = useState(true)
+  const [parseError, setParseError] = useState<string | null>(initialView.parseError)
+  const [selectedRound, setSelectedRound] = useState<number | 'all'>(initialView.selectedRound)
+  const [showReplay, setShowReplay] = useState(initialView.showReplay)
+  const [player, setPlayer] = useState<PlayerInfo | null>(initialView.player)
   const [settings, setSettings] = useState<Settings | null>(null)
-  const [transcribing, setTranscribing] = useState(false)
-  const [splitting, setSplitting] = useState(false)
-  const [progress, setProgress] = useState<{ stage: string; done: number; total: number; message?: string } | null>(null)
   const [bookmarks, setBookmarks] = useState<DemoBookmark[]>([])
-  const [bmTagFilter, setBmTagFilter] = useState<BookmarkTag | 'all'>('all')
-  const [exportingReport, setExportingReport] = useState(false)
+  const [bmTagFilter, setBmTagFilter] = useState<BookmarkTag | 'all'>(initialView.bmTagFilter)
+  const [bottomTab, setBottomTab] = useState<'voice' | 'chat'>(initialView.bottomTab)
 
-  const loadBookmarks = useCallback(async () => {
-    const list = await window.api.bookmarks.list(id).catch(() => [])
-    setBookmarks(list)
-  }, [id])
+  const taskState = useSyncExternalStore(
+    detailTasks.subscribe,
+    () => detailTasks.getSnapshot(id),
+    () => detailTasks.getSnapshot(id)
+  )
+  const { splitting, transcribing, parsing, exporting: exportingReport, progress } = taskState
 
+  const matchNav = useMemo(() => resolveMatchNavigation(orderedDemos, id), [orderedDemos, id])
+  const canNavigatePrev = matchNav.canPrev && Boolean(onSelectDemo)
+  const canNavigateNext = matchNav.canNext && Boolean(onSelectDemo)
+
+  const goPrevMatch = useCallback(() => {
+    if (matchNav.prev && onSelectDemo) onSelectDemo(matchNav.prev.id)
+  }, [matchNav.prev, onSelectDemo])
+
+  const goNextMatch = useCallback(() => {
+    if (matchNav.next && onSelectDemo) onSelectDemo(matchNav.next.id)
+  }, [matchNav.next, onSelectDemo])
+
+  // 上一场 / 下一场键盘导航（屏蔽输入框、弹窗与非当前页签）
   useEffect(() => {
-    void loadBookmarks()
-  }, [loadBookmarks])
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      const isVisible = Boolean(pageRef.current && pageRef.current.getClientRects().length > 0)
+      const hasOpenModal =
+        showReplay ||
+        player !== null ||
+        Boolean(document.querySelector('dialog[open], .modal-overlay'))
+      const action = resolveMatchNavKeyAction(
+        {
+          key: e.key,
+          code: e.code,
+          altKey: e.altKey,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          shiftKey: e.shiftKey,
+          isComposing: e.isComposing,
+          defaultPrevented: e.defaultPrevented,
+          repeat: e.repeat,
+          targetTagName: target?.tagName,
+          targetIsContentEditable: Boolean(target?.isContentEditable)
+        },
+        {
+          isVisible,
+          hasOpenModal,
+          canPrev: canNavigatePrev,
+          canNext: canNavigateNext
+        }
+      )
+      if (!action) return
+      e.preventDefault()
+      if (action === 'prev') goPrevMatch()
+      else goNextMatch()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [canNavigateNext, canNavigatePrev, goNextMatch, goPrevMatch, player, showReplay])
 
+  // 按 demoId 持续跟踪后台语音/解析事件：切场后不丢进度、不串显、不遗留死锁
   useEffect(() => {
-    let timer: NodeJS.Timeout | null = null
+    const hideTimers = new Map<string, ReturnType<typeof setTimeout>>()
+    const clearHideTimer = (demoId: string) => {
+      const timer = hideTimers.get(demoId)
+      if (timer) {
+        clearTimeout(timer)
+        hideTimers.delete(demoId)
+      }
+    }
+
     const offProg = window.api.onEvent('asr:progress', (e) => {
-      if (e.demoId === id) {
-        if (e.stage === 'done') {
-          setProgress(null)
-        } else {
-          setProgress({ stage: e.stage, done: e.done, total: e.total, message: e.message })
-          if (e.total > 0 && e.done >= e.total) {
-            if (timer) clearTimeout(timer)
-            timer = setTimeout(() => {
-              setProgress((p) => (p && p.total > 0 && p.done >= p.total ? null : p))
-            }, 1200)
-          }
+      clearHideTimer(e.demoId)
+      if (e.stage === 'done') {
+        detailTasks.setProgress(e.demoId, null)
+        return
+      }
+      const nextProg = { stage: e.stage, done: e.done, total: e.total, message: e.message }
+      detailTasks.setProgress(e.demoId, nextProg)
+      if (e.total > 0 && e.done >= e.total) {
+        const timer = setTimeout(() => {
+          hideTimers.delete(e.demoId)
+          detailTasks.clearProgressIfSame(e.demoId, nextProg)
+        }, 1200)
+        hideTimers.set(e.demoId, timer)
+      }
+    })
+
+    const offDone = window.api.onEvent('asr:done', (e) => {
+      clearHideTimer(e.demoId)
+      detailTasks.setProgress(e.demoId, null)
+      const active = detailTasks.getActiveVisit()
+      if (active && active.demoId === e.demoId) {
+        const { demoId: curId, visitGen: curGen } = active
+        window.api.library
+          .detail(curId)
+          .then((d) => {
+            if (d && detailTasks.isCurrentVisit(curGen, curId)) {
+              setDetail(d)
+              setParseError(null)
+              setLoadingDetail(false)
+            }
+          })
+          .catch(() => {})
+      }
+    })
+
+    const offDetail = window.api.onEvent('library:detail', (e) => {
+      detailTasks.clearTask(e.id, 'parse')
+      const active = detailTasks.getActiveVisit()
+      if (e.detail && active && active.demoId === e.id) {
+        clearManualPoll()
+        setDetail(e.detail)
+        setParseError(null)
+        setLoadingDetail(false)
+      }
+    })
+
+    const offItem = window.api.onEvent('library:item', (e) => {
+      if (e.meta.status === 'ready') {
+        detailTasks.clearTask(e.id, 'parse')
+      } else if (e.meta.status === 'error') {
+        detailTasks.clearTask(e.id, 'parse')
+        const active = detailTasks.getActiveVisit()
+        if (active && active.demoId === e.id) {
+          clearManualPoll()
+          setParseError(e.meta.error || tRef.current('library.error'))
+          setLoadingDetail(false)
         }
       }
     })
-    const offDone = window.api.onEvent('asr:done', (e) => {
-      if (e.demoId === id) {
-        if (timer) clearTimeout(timer)
-        setProgress(null)
-        window.api.library.detail(id).then((d) => {
-          if (d) setDetail(d)
-        })
-      }
-    })
-    const offDetail = window.api.onEvent('library:detail', (e) => {
-      if (e.id === id && e.detail) {
-        if (timer) clearTimeout(timer)
-        setDetail(e.detail)
-        setProgress(null)
-      }
-    })
+
     return () => {
-      if (timer) clearTimeout(timer)
+      for (const timer of hideTimers.values()) clearTimeout(timer)
+      hideTimers.clear()
       offProg()
       offDone()
       offDetail()
+      offItem()
     }
-  }, [id])
+  }, [clearManualPoll])
 
   const runSplit = async () => {
-    if (splitting || transcribing) return
-    setSplitting(true)
-    setProgress({ stage: 'voice-extract', done: 0, total: 1, message: t('detail.extractingVoice') })
+    const targetId = id
+    const visitGen = visitGenRef.current
+    const lock = detailTasks.tryStartTask(targetId, 'split', visitGen)
+    if (!lock.acquired) return
+    const { taskKey } = lock.entry
+    const visitToast = makeVisitToast(targetId, visitGen)
+    detailTasks.setProgress(
+      targetId,
+      { stage: 'voice-extract', done: 0, total: 1, message: t('detail.extractingVoice') },
+      taskKey
+    )
     try {
-      const n = await window.api.voice.split(id)
-      toast.push(tf('detail.splitDoneToast', { n }))
-      const d = await window.api.library.detail(id)
-      if (d) setDetail(d)
+      const n = await window.api.voice.split(targetId)
+      visitToast.push(tf('detail.splitDoneToast', { n }))
+      const active = detailTasks.getActiveVisit()
+      if (active && active.demoId === targetId) {
+        const refreshGen = active.visitGen
+        const d = await window.api.library.detail(targetId).catch(() => null)
+        if (d && detailTasks.isCurrentVisit(refreshGen, targetId)) setDetail(d)
+      }
     } catch (err) {
-      toast.push(err instanceof Error ? err.message : String(err), 'err')
+      visitToast.push(err instanceof Error ? err.message : String(err), 'err')
     } finally {
-      setSplitting(false)
-      setProgress(null)
+      detailTasks.finishTask(targetId, 'voice', taskKey)
     }
   }
 
   const runTranscribe = async () => {
-    if (splitting || transcribing) return
-    setTranscribing(true)
-    setProgress({ stage: 'voice-extract', done: 0, total: 1, message: t('detail.transcribingVoice') })
+    const targetId = id
+    const visitGen = visitGenRef.current
+    const lock = detailTasks.tryStartTask(targetId, 'transcribe', visitGen)
+    if (!lock.acquired) return
+    const { taskKey } = lock.entry
+    const visitToast = makeVisitToast(targetId, visitGen)
+    detailTasks.setProgress(
+      targetId,
+      { stage: 'voice-extract', done: 0, total: 1, message: t('detail.transcribingVoice') },
+      taskKey
+    )
     try {
-      await window.api.asr.transcribe(id)
-      toast.push(t('library.transcribeDone'))
-      const d = await window.api.library.detail(id)
-      if (d) setDetail(d)
+      await window.api.asr.transcribe(targetId)
+      visitToast.push(t('library.transcribeDone'))
+      const active = detailTasks.getActiveVisit()
+      if (active && active.demoId === targetId) {
+        const refreshGen = active.visitGen
+        const d = await window.api.library.detail(targetId).catch(() => null)
+        if (d && detailTasks.isCurrentVisit(refreshGen, targetId)) setDetail(d)
+      }
     } catch (err) {
-      toast.push(err instanceof Error ? err.message : String(err), 'err')
+      visitToast.push(err instanceof Error ? err.message : String(err), 'err')
     } finally {
-      setTranscribing(false)
-      setProgress(null)
+      detailTasks.finishTask(targetId, 'voice', taskKey)
     }
   }
 
@@ -182,27 +362,29 @@ export function DemoDetailPage({
   )
 
   const syncVoiceMaskToLive = useCallback(
-    async (nextMutedKeys: string[]) => {
+    async (nextMutedKeys: string[], targetId = id, visitGen = visitGenRef.current) => {
       if (!detail) return
       await syncLiveVoiceMask({
         players: detail.meta.players ?? [],
         mutedKeys: nextMutedKeys,
-        toast,
+        toast: makeVisitToast(targetId, visitGen),
         t
       })
     },
-    [detail, t, toast]
+    [detail, id, makeVisitToast, t]
   )
 
   const copyVoiceMaskCommand = useCallback(async () => {
     if (!detail) return
+    const targetId = id
+    const visitGen = visitGenRef.current
     await copyVoiceMaskCommandToClipboard({
       players: detail.meta.players ?? [],
       muted: mutedSet,
-      toast,
+      toast: makeVisitToast(targetId, visitGen),
       t
     })
-  }, [detail, mutedSet, t, toast])
+  }, [detail, id, makeVisitToast, mutedSet, t])
 
   const addBookmark = useCallback(
     async (item: {
@@ -213,58 +395,81 @@ export function DemoDetailPage({
       label: string
       playerName?: string
     }) => {
+      const targetId = id
+      const visitGen = visitGenRef.current
+      const visitToast = makeVisitToast(targetId, visitGen)
       try {
-        const created = await window.api.bookmarks.add({ demoId: id, ...item })
-        setBookmarks((prev) => [...prev, created].sort((a, b) => a.tick - b.tick))
-        toast.push(t('bookmarks.added'))
+        const created = await window.api.bookmarks.add({ demoId: targetId, ...item })
+        if (detailTasks.isCurrentVisit(visitGen, targetId)) {
+          setBookmarks((prev) => [...prev, created].sort((a, b) => a.tick - b.tick))
+        }
+        visitToast.push(t('bookmarks.added'))
       } catch {
-        toast.push(t('common.error'), 'err')
+        visitToast.push(t('common.error'), 'err')
       }
     },
-    [id, t, toast]
+    [id, makeVisitToast, t]
   )
 
   const updateBookmark = useCallback(
     async (bmId: string, patch: Partial<Pick<DemoBookmark, 'tag' | 'note'>>) => {
+      const targetId = id
+      const visitGen = visitGenRef.current
       const updated = await window.api.bookmarks.update(bmId, patch).catch(() => null)
-      if (updated) {
+      if (updated && detailTasks.isCurrentVisit(visitGen, targetId)) {
         setBookmarks((prev) => prev.map((b) => (b.id === bmId ? updated : b)))
       }
     },
-    []
+    [id]
   )
 
   const removeBookmark = useCallback(
     async (bmId: string) => {
+      const targetId = id
+      const visitGen = visitGenRef.current
+      const visitToast = makeVisitToast(targetId, visitGen)
       const ok = await window.api.bookmarks.remove(bmId).catch(() => false)
       if (ok) {
-        setBookmarks((prev) => prev.filter((b) => b.id !== bmId))
-        toast.push(t('bookmarks.removed'))
+        if (detailTasks.isCurrentVisit(visitGen, targetId)) {
+          setBookmarks((prev) => prev.filter((b) => b.id !== bmId))
+        }
+        visitToast.push(t('bookmarks.removed'))
       }
     },
-    [t, toast]
+    [id, makeVisitToast, t]
   )
 
   const copyBookmarkPlaylist = useCallback(async () => {
     if (!detail || bookmarks.length === 0) return
+    const targetId = id
+    const visitGen = visitGenRef.current
+    const visitToast = makeVisitToast(targetId, visitGen)
+    const count = bookmarks.length
     const text = buildBookmarkPlaylist(bookmarks, {
       mapName: formatMapName(detail.meta.mapName) || detail.meta.fileName,
       leadInTicks: Math.round((detail.meta.tickRate ?? 64) * 4)
     })
     try {
       await navigator.clipboard.writeText(text)
-      toast.push(tf('bookmarks.playlistCopied', { n: bookmarks.length }))
+      visitToast.push(tf('bookmarks.playlistCopied', { n: count }))
     } catch {
-      toast.push(t('playback.copyFailed'), 'err')
+      visitToast.push(t('playback.copyFailed'), 'err')
     }
-  }, [bookmarks, detail, t, tf, toast])
+  }, [bookmarks, detail, id, makeVisitToast, t, tf])
 
   const exportMatchReport = useCallback(async () => {
-    if (!detail || exportingReport) return
-    setExportingReport(true)
+    if (!detail) return
+    const targetId = id
+    const visitGen = visitGenRef.current
+    const lock = detailTasks.tryStartTask(targetId, 'export', visitGen)
+    if (!lock.acquired) return
+    const { taskKey } = lock.entry
+    const visitToast = makeVisitToast(targetId, visitGen)
+    const snapDetail = detail
+    const snapBookmarks = bookmarks
     try {
       const chats = await window.api.ai.listChats().catch(() => [])
-      const matchedChat = chats.find((c) => c.demoId === detail.meta.id)
+      const matchedChat = chats.find((c) => c.demoId === snapDetail.meta.id)
       let aiSummary = ''
       if (matchedChat) {
         for (let i = matchedChat.messages.length - 1; i >= 0; i--) {
@@ -275,72 +480,86 @@ export function DemoDetailPage({
         }
       }
       const html = buildMatchReportHtml({
-        detail,
-        bookmarks,
+        detail: snapDetail,
+        bookmarks: snapBookmarks,
         aiSummary,
         lang
       })
-      const base = (detail.meta.mapName ?? 'demo').replace(/[^A-Za-z0-9_-]+/g, '_')
+      const base = (snapDetail.meta.mapName ?? 'demo').replace(/[^A-Za-z0-9_-]+/g, '_')
       const res = await window.api.app.saveTextFile({
         defaultName: `${base}_match_report.html`,
         content: html,
         filters: [{ name: 'HTML Report (*.html)', extensions: ['html'] }],
         openAfterSave: true
       })
-      if (res.ok) toast.push(t('export.reportSuccess'))
-      else if (!res.canceled && res.error) toast.push(tf('export.reportFailed', { msg: res.error }), 'err')
+      if (res.ok) visitToast.push(t('export.reportSuccess'))
+      else if (!res.canceled && res.error) visitToast.push(tf('export.reportFailed', { msg: res.error }), 'err')
+    } catch (err) {
+      visitToast.push(
+        tf('export.reportFailed', { msg: err instanceof Error ? err.message : String(err) }),
+        'err'
+      )
     } finally {
-      setExportingReport(false)
+      detailTasks.finishTask(targetId, 'export', taskKey)
     }
-  }, [bookmarks, detail, exportingReport, lang, t, tf, toast])
+  }, [bookmarks, detail, id, lang, makeVisitToast, t, tf])
 
   const togglePlayerMute = useCallback(
     async (p: { steamId?: string; name: string; slot?: number }) => {
+      const targetId = id
+      const visitGen = visitGenRef.current
+      const visitToast = makeVisitToast(targetId, visitGen)
       const curList = settings?.overlay?.mutedPlayers ?? []
       const outcome = togglePlayerMuteList(curList, p)
       if (!outcome.ok) {
         if (outcome.reason === 'unknown-slot') {
-          toast.push(tf('detail.slotUnknownCannotMute', { name: p.name }), 'warn')
+          visitToast.push(tf('detail.slotUnknownCannotMute', { name: p.name }), 'warn')
         }
         return
       }
 
       const updated = await saveMutedPlayersSetting(settings, outcome.nextList)
       setSettings(updated)
-      void syncVoiceMaskToLive(outcome.nextList)
+      void syncVoiceMaskToLive(outcome.nextList, targetId, visitGen)
       if (outcome.action === 'unmuted') {
-        toast.push(tf('detail.playerUnmuted', { name: p.name }))
+        visitToast.push(tf('detail.playerUnmuted', { name: p.name }))
       } else {
-        toast.push(tf('detail.playerMuted', { name: p.name }), 'warn')
+        visitToast.push(tf('detail.playerMuted', { name: p.name }), 'warn')
       }
     },
-    [settings, syncVoiceMaskToLive, tf, toast]
+    [id, makeVisitToast, settings, syncVoiceMaskToLive, tf]
   )
 
   const muteAll = useCallback(async () => {
     if (!detail) return
+    const targetId = id
+    const visitGen = visitGenRef.current
+    const visitToast = makeVisitToast(targetId, visitGen)
     const outcome = muteAllPlayersList(detail.meta.players ?? [])
     if (!outcome.ok) {
-      toast.push(t('detail.allSlotsUnknown'), 'warn')
+      visitToast.push(t('detail.allSlotsUnknown'), 'warn')
       return
     }
     const updated = await saveMutedPlayersSetting(settings, outcome.nextList)
     setSettings(updated)
-    void syncVoiceMaskToLive(outcome.nextList)
-    toast.push(
+    void syncVoiceMaskToLive(outcome.nextList, targetId, visitGen)
+    visitToast.push(
       outcome.skippedCount > 0
         ? tf('detail.mutedPartial', { muted: outcome.mutedCount, skipped: outcome.skippedCount })
         : tf('detail.mutedAll', { muted: outcome.mutedCount }),
       'warn'
     )
-  }, [detail, settings, syncVoiceMaskToLive, t, tf, toast])
+  }, [detail, id, makeVisitToast, settings, syncVoiceMaskToLive, t, tf])
 
   const unmuteAll = useCallback(async () => {
+    const targetId = id
+    const visitGen = visitGenRef.current
+    const visitToast = makeVisitToast(targetId, visitGen)
     const updated = await saveMutedPlayersSetting(settings, [])
     setSettings(updated)
-    void syncVoiceMaskToLive([])
-    toast.push(t('detail.unmutedAll'))
-  }, [settings, syncVoiceMaskToLive, t, toast])
+    void syncVoiceMaskToLive([], targetId, visitGen)
+    visitToast.push(t('detail.unmutedAll'))
+  }, [id, makeVisitToast, settings, syncVoiceMaskToLive, t])
 
   const isTeamMuted = useCallback(
     (team: 'T' | 'CT') => isTeamAllMuted(detail?.meta.players ?? [], team, mutedSet),
@@ -350,19 +569,22 @@ export function DemoDetailPage({
   const toggleTeamMute = useCallback(
     async (team: 'T' | 'CT') => {
       if (!detail) return
+      const targetId = id
+      const visitGen = visitGenRef.current
+      const visitToast = makeVisitToast(targetId, visitGen)
       const cur = settings?.overlay?.mutedPlayers ?? []
       const outcome = toggleTeamMuteList(cur, detail.meta.players ?? [], team)
       const teamLabel = team === 'T' ? t('detail.teamTName') : t('detail.teamCTName')
       if (!outcome.ok) {
         if (outcome.reason === 'all-unknown-slots') {
-          toast.push(tf('detail.teamSlotsUnknown', { team: teamLabel }), 'warn')
+          visitToast.push(tf('detail.teamSlotsUnknown', { team: teamLabel }), 'warn')
         }
         return
       }
       if (outcome.action === 'unmuted') {
-        toast.push(tf('detail.teamUnmuted', { team: teamLabel }))
+        visitToast.push(tf('detail.teamUnmuted', { team: teamLabel }))
       } else {
-        toast.push(
+        visitToast.push(
           outcome.skippedCount > 0
             ? tf('detail.teamMutedPartial', { team: teamLabel, skipped: outcome.skippedCount })
             : tf('detail.teamMuted', { team: teamLabel }),
@@ -371,50 +593,187 @@ export function DemoDetailPage({
       }
       const updated = await saveMutedPlayersSetting(settings, outcome.nextList)
       setSettings(updated)
-      void syncVoiceMaskToLive(outcome.nextList)
+      void syncVoiceMaskToLive(outcome.nextList, targetId, visitGen)
     },
-    [detail, settings, syncVoiceMaskToLive, t, tf, toast]
+    [detail, id, makeVisitToast, settings, syncVoiceMaskToLive, t, tf]
   )
 
-
+  // 更改 demo ID 时递增访问代数、彻底重置内部临时状态、清理旧轮询，防止 A→B→A 陈旧回写
   useEffect(() => {
-    let alive = true
+    const visit = detailTasks.beginVisit(id)
+    const targetId = visit.demoId
+    const visitGen = visit.visitGen
+    visitGenRef.current = visitGen
+    clearManualPoll()
+
+    const fresh = createInitialDetailViewState()
+    setSelectedRound(fresh.selectedRound)
+    setShowReplay(fresh.showReplay)
+    setPlayer(fresh.player)
+    setBmTagFilter(fresh.bmTagFilter)
+    setBottomTab(fresh.bottomTab)
+    setParseError(fresh.parseError)
+    setBookmarks([])
     setDetail(null)
-    window.api.library.detail(id).then(async (d) => {
-      if (!alive) return
-      if (d) {
-        setDetail(d)
-      } else {
+    setLoadingDetail(true)
+
+    const scroller = pageRef.current?.closest('.page-scroll')
+    if (scroller) scroller.scrollTop = 0
+
+    let alive = true
+    let pollTimer: ReturnType<typeof setInterval> | null = null
+    let stopPollTimer: ReturnType<typeof setTimeout> | null = null
+    const clearAutoPoll = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer)
+        pollTimer = null
+      }
+      if (stopPollTimer) {
+        clearTimeout(stopPollTimer)
+        stopPollTimer = null
+      }
+    }
+
+    const startAutoPoll = (ownedParseTaskKey?: number) => {
+      clearAutoPoll()
+      pollTimer = setInterval(async () => {
+        if (!alive || !detailTasks.isCurrentVisit(visitGen, targetId)) {
+          clearAutoPoll()
+          return
+        }
+        const nd = await window.api.library.detail(targetId).catch(() => null)
+        if (!alive || !detailTasks.isCurrentVisit(visitGen, targetId)) {
+          clearAutoPoll()
+          return
+        }
+        if (nd) {
+          clearAutoPoll()
+          if (ownedParseTaskKey !== undefined) {
+            detailTasks.finishTask(targetId, 'parse', ownedParseTaskKey)
+          } else {
+            detailTasks.clearTask(targetId, 'parse')
+          }
+          setDetail(nd)
+          setParseError(null)
+          setLoadingDetail(false)
+          return
+        }
+        const curList = await window.api.library.list().catch(() => [])
+        if (!alive || !detailTasks.isCurrentVisit(visitGen, targetId)) {
+          clearAutoPoll()
+          return
+        }
+        const curMeta = curList.find((item) => item.id === targetId)
+        if (curMeta?.status === 'error') {
+          clearAutoPoll()
+          if (ownedParseTaskKey !== undefined) {
+            detailTasks.finishTask(targetId, 'parse', ownedParseTaskKey)
+          } else {
+            detailTasks.clearTask(targetId, 'parse')
+          }
+          setParseError(curMeta.error || tRef.current('library.error'))
+          setLoadingDetail(false)
+        }
+      }, 500)
+
+      stopPollTimer = setTimeout(() => {
+        clearAutoPoll()
+        if (ownedParseTaskKey !== undefined) {
+          detailTasks.finishTask(targetId, 'parse', ownedParseTaskKey)
+        } else {
+          detailTasks.clearTask(targetId, 'parse')
+        }
+        if (alive && detailTasks.isCurrentVisit(visitGen, targetId)) {
+          setParseError(tRef.current('detail.parseTimeout'))
+          setLoadingDetail(false)
+        }
+      }, 60000)
+    }
+
+    window.api.bookmarks
+      .list(targetId)
+      .then((list) => {
+        if (alive && detailTasks.isCurrentVisit(visitGen, targetId)) setBookmarks(list)
+      })
+      .catch(() => {
+        if (alive && detailTasks.isCurrentVisit(visitGen, targetId)) setBookmarks([])
+      })
+
+    window.api.library
+      .detail(targetId)
+      .then(async (d) => {
+        if (!alive || !detailTasks.isCurrentVisit(visitGen, targetId)) return
+        if (d) {
+          detailTasks.clearTask(targetId, 'parse')
+          setDetail(d)
+          setParseError(null)
+          setLoadingDetail(false)
+          return
+        }
         // 详情缓存失效（解析器升级）→ 检查 index 中 meta 状态并自动重新解析
         const list = await window.api.library.list().catch(() => [])
-        const m = list.find((item) => item.id === id)
-        if (m?.status === 'ready') {
-          window.api.library.parse(id).then(() => {
-            const poll = setInterval(async () => {
-              const nd = await window.api.library.detail(id)
-              if (nd) {
-                clearInterval(poll)
-                if (alive) setDetail(nd)
-              }
-            }, 500)
-            setTimeout(() => clearInterval(poll), 60000)
-          })
+        if (!alive || !detailTasks.isCurrentVisit(visitGen, targetId)) return
+        const m = list.find((item) => item.id === targetId)
+        if (m?.status === 'error') {
+          detailTasks.clearTask(targetId, 'parse')
+          setParseError(m.error || tRef.current('library.error'))
+          setLoadingDetail(false)
+        } else if (m?.status === 'ready') {
+          const lock = detailTasks.tryStartTask(targetId, 'parse', visitGen)
+          if (lock.acquired) {
+            const { taskKey } = lock.entry
+            window.api.library
+              .parse(targetId)
+              .then(() => {
+                if (!alive || !detailTasks.isCurrentVisit(visitGen, targetId)) return
+                startAutoPoll(taskKey)
+              })
+              .catch((err) => {
+                clearAutoPoll()
+                detailTasks.finishTask(targetId, 'parse', taskKey)
+                if (alive && detailTasks.isCurrentVisit(visitGen, targetId)) {
+                  const msg = err instanceof Error && err.message ? err.message : tRef.current('library.error')
+                  setParseError(msg)
+                  setLoadingDetail(false)
+                  toastRef.current.push(msg, 'err')
+                }
+              })
+          } else {
+            startAutoPoll()
+          }
+        } else if (m?.status === 'parsing' || detailTasks.getSnapshot(targetId).parsing) {
+          startAutoPoll()
+        } else {
+          setLoadingDetail(false)
         }
-      }
-    })
+      })
+      .catch((err) => {
+        clearAutoPoll()
+        if (alive && detailTasks.isCurrentVisit(visitGen, targetId)) {
+          const msg = err instanceof Error && err.message ? err.message : tRef.current('library.error')
+          setParseError(msg)
+          setLoadingDetail(false)
+        }
+      })
+
     return () => {
       alive = false
+      clearAutoPoll()
+      clearManualPoll()
+      detailTasks.endVisit(visitGen)
     }
-  }, [id])
+  }, [clearManualPoll, id])
 
   /** 局外一键启动或局内跳转（三页统一：CS2 未运行直接拉起定位，运行中复制指令） */
   const playFromTick = async (tick?: number) => {
     if (!detail) return
+    const targetId = id
+    const visitGen = visitGenRef.current
     await playOrJumpDemo({
       demoId: detail.meta.id,
       demoPath: detail.meta.path,
       tick,
-      toast,
+      toast: makeVisitToast(targetId, visitGen),
       t
     })
   }
@@ -429,19 +788,73 @@ export function DemoDetailPage({
   }
 
   const parseAndWait = async () => {
-    await window.api.library.parse(id)
-    toast.push(t('library.parseStart'))
-    for (let i = 0; i < 120; i++) {
-      await new Promise((r) => setTimeout(r, 500))
-      const d = await window.api.library.detail(id)
-      if (d) {
-        setDetail(d)
+    const targetId = id
+    const visitGen = visitGenRef.current
+    const lock = detailTasks.tryStartTask(targetId, 'parse', visitGen)
+    if (!lock.acquired) return
+    const { taskKey } = lock.entry
+    const visitToast = makeVisitToast(targetId, visitGen)
+    clearManualPoll()
+    setParseError(null)
+    setLoadingDetail(true)
+    try {
+      await window.api.library.parse(targetId)
+    } catch (err) {
+      clearManualPoll()
+      detailTasks.finishTask(targetId, 'parse', taskKey)
+      if (detailTasks.isCurrentVisit(visitGen, targetId)) {
+        const msg = err instanceof Error && err.message ? err.message : tRef.current('library.error')
+        setParseError(msg)
+        setLoadingDetail(false)
+        visitToast.push(msg, 'err')
+      }
+      return
+    }
+
+    if (!detailTasks.isCurrentVisit(visitGen, targetId)) return
+    visitToast.push(t('library.parseStart'))
+
+    manualPollRef.current.interval = setInterval(async () => {
+      if (!detailTasks.isCurrentVisit(visitGen, targetId)) {
+        clearManualPoll()
         return
       }
-    }
-  }
+      const d = await window.api.library.detail(targetId).catch(() => null)
+      if (!detailTasks.isCurrentVisit(visitGen, targetId)) {
+        clearManualPoll()
+        return
+      }
+      if (d) {
+        clearManualPoll()
+        detailTasks.finishTask(targetId, 'parse', taskKey)
+        setDetail(d)
+        setParseError(null)
+        setLoadingDetail(false)
+        return
+      }
+      const curList = await window.api.library.list().catch(() => [])
+      if (!detailTasks.isCurrentVisit(visitGen, targetId)) {
+        clearManualPoll()
+        return
+      }
+      const curMeta = curList.find((item) => item.id === targetId)
+      if (curMeta?.status === 'error') {
+        clearManualPoll()
+        detailTasks.finishTask(targetId, 'parse', taskKey)
+        setParseError(curMeta.error || tRef.current('library.error'))
+        setLoadingDetail(false)
+      }
+    }, 500)
 
-  const [bottomTab, setBottomTab] = useState<'voice' | 'chat'>('voice')
+    manualPollRef.current.timeout = setTimeout(() => {
+      clearManualPoll()
+      detailTasks.finishTask(targetId, 'parse', taskKey)
+      if (detailTasks.isCurrentVisit(visitGen, targetId)) {
+        setParseError(tRef.current('detail.parseTimeout'))
+        setLoadingDetail(false)
+      }
+    }, 60000)
+  }
 
   // 保证所有 Hook 在组件顶层无条件执行（严禁放在 if (!detail) 之后，避免 React Error #310）
   const allKills = useMemo(() => (detail ? detail.rounds.flatMap((r) => r.kills) : []), [detail])
@@ -484,14 +897,99 @@ export function DemoDetailPage({
     return [...list].sort((a, b) => a.tick - b.tick)
   }, [detail, selectedRound])
 
+  const playerGroups = useMemo(
+    () => groupPlayersBySide(detail?.meta.players ?? []),
+    [detail]
+  )
+  const keyMoments = useMemo(
+    () =>
+      detail
+        ? extractKeyMoments(detail, {
+            hideFiveVFiveEconomy: (detail.meta.players ?? []).length !== 10
+          })
+        : [],
+    [detail]
+  )
+
+  const matchNavControls = (
+    <div className="detail-match-nav" role="group" aria-label={t('detail.matchNavAria')}>
+      <button
+        type="button"
+        className="step-btn detail-match-nav-btn"
+        disabled={!canNavigatePrev}
+        onClick={goPrevMatch}
+        aria-keyshortcuts="Alt+ArrowLeft BracketLeft"
+        title={
+          matchNav.prev
+            ? tf('detail.prevMatchTip', { name: formatDemoNavLabel(matchNav.prev) })
+            : matchNav.index < 0
+              ? t('detail.matchNavOutOfList')
+              : t('detail.prevMatchDisabled')
+        }
+      >
+        <IcChevronLeft size={12} />
+        <span>{t('detail.prevMatch')}</span>
+      </button>
+      {matchNav.index >= 0 && (
+        <span
+          className="detail-match-nav-pos"
+          aria-live="polite"
+          title={tf('detail.matchNavPos', { cur: matchNav.index + 1, total: matchNav.total })}
+        >
+          {matchNav.index + 1} / {matchNav.total}
+        </span>
+      )}
+      <button
+        type="button"
+        className="step-btn detail-match-nav-btn"
+        disabled={!canNavigateNext}
+        onClick={goNextMatch}
+        aria-keyshortcuts="Alt+ArrowRight BracketRight"
+        title={
+          matchNav.next
+            ? tf('detail.nextMatchTip', { name: formatDemoNavLabel(matchNav.next) })
+            : matchNav.index < 0
+              ? t('detail.matchNavOutOfList')
+              : t('detail.nextMatchDisabled')
+        }
+      >
+        <span>{t('detail.nextMatch')}</span>
+        <IcChevronRight size={12} />
+      </button>
+    </div>
+  )
+
   if (!detail) {
+    const currentOrdered = orderedDemos.find((d) => d.id === id)
     return (
-      <div className="page">
-        <Empty ghost="DEMO" hint={t('library.notParsed')}>
-          <Btn variant="accent" onClick={parseAndWait} style={{ marginTop: 8 }}>
-            {t('library.parseNow')}
+      <div className="page detail-page" ref={pageRef}>
+        <div className="detail-empty-nav">
+          <Btn variant="ghost" size="sm" onClick={onBack}>
+            <IcBack size={12} />
+            {t('common.back')}
           </Btn>
-        </Empty>
+          {matchNavControls}
+          {currentOrdered && (
+            <span className="muted detail-empty-file" title={currentOrdered.path}>
+              {formatDemoNavLabel(currentOrdered)}
+            </span>
+          )}
+        </div>
+        {loadingDetail || parsing ? (
+          <Empty ghost="DEMO" hint={t('detail.loadingDetail')} />
+        ) : parseError ? (
+          <Empty ghost={t('detail.parseFailedTitle')} hint={parseError}>
+            <Btn variant="danger" onClick={parseAndWait} disabled={parsing} style={{ marginTop: 8 }}>
+              {t('library.retry')}
+            </Btn>
+          </Empty>
+        ) : (
+          <Empty ghost="DEMO" hint={t('library.notParsed')}>
+            <Btn variant="accent" onClick={parseAndWait} disabled={parsing} style={{ marginTop: 8 }}>
+              {t('library.parseNow')}
+            </Btn>
+          </Empty>
+        )}
       </div>
     )
   }
@@ -512,7 +1010,14 @@ export function DemoDetailPage({
     voice.length > 0 ? voice.reduce((s, v) => s + (v.endSec - v.timeSec), 0) : (meta.voiceSec ?? 0)
 
   return (
-    <div className="page detail-page">
+    <div className="page detail-page" ref={pageRef}>
+      {showReplay && (
+        <ReplayDialog
+          detail={detail}
+          initialRound={round?.roundNum}
+          onClose={() => setShowReplay(false)}
+        />
+      )}
       {unsupportedMode && (
         <div
           style={{
@@ -542,6 +1047,7 @@ export function DemoDetailPage({
                   <IcBack size={12} />
                   {t('common.back')}
                 </Btn>
+                {matchNavControls}
                 <span className="map detail-map">
                   {formatMapName(meta.mapName) || '—'}
                 </span>
@@ -556,6 +1062,17 @@ export function DemoDetailPage({
               </div>
             </div>
             <div className="detail-hero-actions">
+              <Btn
+                size="sm"
+                className="detail-replay-button"
+                variant="accent"
+                title={t('replay.intro')}
+                aria-haspopup="dialog"
+                onClick={() => setShowReplay(true)}
+              >
+                <Radar size={15} aria-hidden="true" />
+                {t('replay.open')}
+              </Btn>
               <Btn
                 size="sm"
                 variant="accent"
@@ -709,10 +1226,8 @@ export function DemoDetailPage({
           </div>
         }
       >
-        {unsupportedMode ? (
-          <div className="muted detail-empty">
-            {tf('detail.unsupportedModeDesc', { count: playerCount })}
-          </div>
+        {playerGroups.length === 0 ? (
+          <div className="muted detail-empty">{t('detail.noPlayers')}</div>
         ) : (
           <div className="tbl-wrap detail-table-wrap">
             <table className="tbl detail-table">
@@ -733,105 +1248,169 @@ export function DemoDetailPage({
                 <th>{t('detail.hud.mvp')}</th>
               </tr>
             </thead>
-            <tbody>
-              {(meta.players ?? []).map((p, i) => {
-                const muted = isPlayerMuted(p)
-                const slotKnown = hasUsableVoiceSlot(p)
-                return (
-                  <tr
-                    key={p.steamId || p.name}
-                    className={`player-row ${muted ? 'player-muted' : ''}`}
-                    onClick={() => setPlayer(p)}
-                    title={t('detail.playerDetail')}
-                  >
-                    <td className="num muted">{i + 1}</td>
-                    <td>
-                      <button
-                        type="button"
-                        className="player-name-btn"
-                        aria-label={tf('detail.viewPlayerAria', { name: p.name })}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          setPlayer(p)
-                        }}
-                      >
-                        <Avatar name={p.name} team={p.team} size={24} avatar={p.avatar} muted={muted} />
-                        <span
-                          className={`nm detail-player-name ${p.team === 'T' ? 't' : p.team === 'CT' ? 'ct' : ''}${muted ? ' is-muted' : ''}`}
-                        >
-                          {p.name}
-                        </span>
-                        {(p.team === 'T' || p.team === 'CT') && (
-                          <span className={`detail-team-chip ${p.team === 'T' ? 't' : 'ct'}`}>{p.team}</span>
-                        )}
-                      </button>
-                    </td>
-                    <td onClick={(e) => e.stopPropagation()} style={{ textAlign: 'center' }}>
-                      <button
-                        type="button"
-                        className={`btn-mic-toggle ${!slotKnown ? 'unknown' : muted ? 'muted' : 'active'}`}
-                        onClick={() => togglePlayerMute(p)}
-                        disabled={!slotKnown && !muted}
-                        title={
-                          !slotKnown
-                            ? t('detail.slotUnknownTip')
-                            : muted
-                              ? tf('detail.clickUnmutePlayer', {
-                                  name: p.name,
-                                  slot: typeof p.slot === 'number' ? ` (Slot ${p.slot})` : ''
-                                })
-                              : tf('detail.clickMutePlayer', {
-                                  name: p.name,
-                                  slot: typeof p.slot === 'number' ? ` (Slot ${p.slot})` : ''
-                                })
-                        }
-                      >
-                        {muted ? <IcMicOff size={12} /> : <IcMic size={12} />}
-                        <span>
-                          {!slotKnown
-                            ? t('detail.slotUnknownShort')
-                            : muted
-                              ? t('detail.micMutedShort')
-                              : t('detail.micOpenShort')}
-                        </span>
-                      </button>
-                      {!slotKnown && (
-                        <div className="detail-slot-warn">
-                          {t('detail.slotUnknownTip')}
+            {playerGroups.map((group) => {
+              const sideKey = group.side.toLowerCase()
+              const sideTitle =
+                group.side === 'T'
+                  ? t('detail.groupSideT')
+                  : group.side === 'CT'
+                    ? t('detail.groupSideCT')
+                    : t('detail.groupSideUnknown')
+              const sideNote =
+                group.side === 'UNKNOWN'
+                  ? t('detail.groupUnknownHint')
+                  : t('detail.groupStartingSide')
+              return (
+                <tbody key={group.side} className={`detail-team-tbody side-${sideKey}`}>
+                  <tr className={`detail-team-group-row side-${sideKey}`}>
+                    <td colSpan={13}>
+                      <div className="detail-team-group-bar">
+                        <div className="detail-team-group-id">
+                          <span className={`detail-team-chip ${sideKey}`}>{group.side}</span>
+                          <span className="detail-team-group-name">{sideTitle}</span>
+                          <span className="detail-team-group-count">
+                            {tf('detail.groupCount', { n: group.players.length })}
+                          </span>
+                          {sideNote && <span className="detail-team-group-note">{sideNote}</span>}
                         </div>
-                      )}
+                        <div className="detail-team-group-stats">
+                          <span>
+                            {tf('detail.groupSummaryKd', {
+                              kills: group.totalKills,
+                              deaths: group.totalDeaths
+                            })}
+                          </span>
+                          {group.avgAdr !== null && (
+                            <span>{tf('detail.groupSummaryAdr', { adr: group.avgAdr.toFixed(1) })}</span>
+                          )}
+                          {group.avgRating !== null && (
+                            <span>
+                              {tf('detail.groupSummaryRating', { rating: group.avgRating.toFixed(2) })}
+                            </span>
+                          )}
+                        </div>
+                      </div>
                     </td>
-                    <td
-                      className={`num ${p.rating && p.rating >= 1.2 ? 'win-rating' : p.rating && p.rating < 0.85 ? 'low-rating' : ''}`}
-                      style={{ fontWeight: 700 }}
-                    >
-                      {p.rating !== undefined ? p.rating.toFixed(2) : '—'}
-                    </td>
-                    <td className="num" style={{ fontWeight: 600 }}>{p.adr !== undefined ? p.adr : '—'}</td>
-                    <td className="num">{p.kast !== undefined ? `${p.kast}%` : '—'}</td>
-                    <td className="num">{p.kills}</td>
-                    <td className="num">{p.deaths}</td>
-                    <td className="num">{p.hsp}%</td>
-                    <td className="num">{p.firstKills !== undefined ? `${p.firstKills}/${p.firstDeaths ?? 0}` : '—'}</td>
-                    <td
-                      className="num"
-                      title={tf('detail.utilDamageTip', {
-                        total: p.utilityDamage ?? 0,
-                        avg: p.utilityDamagePerRound ?? 0
-                      })}
-                    >
-                      {p.utilityDamage ?? 0}
-                    </td>
-                    <td className="num">{p.flashAssists ?? 0}</td>
-                    <td className="num">{p.mvp}</td>
                   </tr>
-                )
-              })}
-            </tbody>
+                  {group.players.map((p, i) => {
+                    const muted = isPlayerMuted(p)
+                    const slotKnown = hasUsableVoiceSlot(p)
+                    return (
+                      <tr
+                        key={p.steamId || `${group.side}-${p.name}-${i}`}
+                        className={`player-row ${muted ? 'player-muted' : ''}`}
+                        onClick={() => setPlayer(p)}
+                        title={t('detail.playerDetail')}
+                      >
+                        <td className="num muted">{i + 1}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="player-name-btn"
+                            aria-label={tf('detail.viewPlayerAria', { name: p.name })}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setPlayer(p)
+                            }}
+                          >
+                            <Avatar name={p.name} team={p.team} size={24} avatar={p.avatar} muted={muted} />
+                            <span
+                              className={`nm detail-player-name ${p.team === 'T' ? 't' : p.team === 'CT' ? 'ct' : ''}${muted ? ' is-muted' : ''}`}
+                            >
+                              {p.name}
+                            </span>
+                            {p.team === 'T' || p.team === 'CT' ? (
+                              <span className={`detail-team-chip ${p.team === 'T' ? 't' : 'ct'}`}>{p.team}</span>
+                            ) : (
+                              <span className="detail-team-chip unknown">
+                                {p.team === 'SPEC' ? 'SPEC' : 'UNKNOWN'}
+                              </span>
+                            )}
+                          </button>
+                        </td>
+                        <td onClick={(e) => e.stopPropagation()} style={{ textAlign: 'center' }}>
+                          <button
+                            type="button"
+                            className={`btn-mic-toggle ${!slotKnown ? 'unknown' : muted ? 'muted' : 'active'}`}
+                            onClick={() => togglePlayerMute(p)}
+                            disabled={!slotKnown && !muted}
+                            title={
+                              !slotKnown
+                                ? t('detail.slotUnknownTip')
+                                : muted
+                                  ? tf('detail.clickUnmutePlayer', {
+                                      name: p.name,
+                                      slot: typeof p.slot === 'number' ? ` (Slot ${p.slot})` : ''
+                                    })
+                                  : tf('detail.clickMutePlayer', {
+                                      name: p.name,
+                                      slot: typeof p.slot === 'number' ? ` (Slot ${p.slot})` : ''
+                                    })
+                            }
+                          >
+                            {muted ? <IcMicOff size={12} /> : <IcMic size={12} />}
+                            <span>
+                              {!slotKnown
+                                ? t('detail.slotUnknownShort')
+                                : muted
+                                  ? t('detail.micMutedShort')
+                                  : t('detail.micOpenShort')}
+                            </span>
+                          </button>
+                          {!slotKnown && (
+                            <div className="detail-slot-warn">
+                              {t('detail.slotUnknownTip')}
+                            </div>
+                          )}
+                        </td>
+                        <td
+                          className={`num ${p.rating && p.rating >= 1.2 ? 'win-rating' : p.rating && p.rating < 0.85 ? 'low-rating' : ''}`}
+                          style={{ fontWeight: 700 }}
+                        >
+                          {p.rating !== undefined ? p.rating.toFixed(2) : '—'}
+                        </td>
+                        <td className="num" style={{ fontWeight: 600 }}>{p.adr !== undefined ? p.adr : '—'}</td>
+                        <td className="num">{p.kast !== undefined ? `${p.kast}%` : '—'}</td>
+                        <td className="num">{p.kills}</td>
+                        <td className="num">{p.deaths}</td>
+                        <td className="num">{p.hsp}%</td>
+                        <td className="num">{p.firstKills !== undefined ? `${p.firstKills}/${p.firstDeaths ?? 0}` : '—'}</td>
+                        <td
+                          className="num"
+                          title={tf('detail.utilDamageTip', {
+                            total: p.utilityDamage ?? 0,
+                            avg: p.utilityDamagePerRound ?? 0
+                          })}
+                        >
+                          {p.utilityDamage ?? 0}
+                        </td>
+                        <td className="num">{p.flashAssists ?? 0}</td>
+                        <td className="num">{p.mvp}</td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              )
+            })}
             </table>
           </div>
         )}
       </Panel>
+
+      {/* 真实数据驱动：本场关键瞬间速览（多杀 / 特殊击杀 / 经济翻盘 / 语音最密回合） */}
+      {keyMoments.length > 0 && (
+        <KeyMomentsStrip
+          moments={keyMoments}
+          selectedRound={selectedRound}
+          tickRate={meta.tickRate ?? 64}
+          onSelectMoment={(m) => {
+            setSelectedRound((cur) => (cur === m.roundNum ? 'all' : m.roundNum))
+            if (m.kind === 'voice-peak') setBottomTab('voice')
+          }}
+          onJump={(tick) => void jump(tick)}
+          onBookmark={(item) => void addBookmark(item)}
+        />
+      )}
 
       {/* 回合简报 */}
       {round && (
@@ -1972,7 +2551,13 @@ function PlayerModal({
               )}
             </div>
             <div className="pm-sub" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span>{player.team === 'T' ? t('detail.teamTShort') : player.team === 'CT' ? t('detail.teamCTShort') : '—'}</span>
+              <span>
+                {player.team === 'T'
+                  ? t('detail.teamTShort')
+                  : player.team === 'CT'
+                    ? t('detail.teamCTShort')
+                    : t('detail.teamUnknownShort')}
+              </span>
               {hasUsableVoiceSlot(player) ? (
                 <span style={{ color: 'var(--text-2)', fontSize: 11.5, fontFamily: 'monospace' }}>
                   CS2 Slot: {player.slot}
@@ -2267,6 +2852,156 @@ function RoundStrip({
           <IcJump size={12} />
           R{round.roundNum}
         </Btn>
+      </div>
+    </Panel>
+  )
+}
+
+function KeyMomentsStrip({
+  moments,
+  selectedRound,
+  tickRate,
+  onSelectMoment,
+  onJump,
+  onBookmark
+}: {
+  moments: readonly KeyMoment[]
+  selectedRound: number | 'all'
+  tickRate: number
+  onSelectMoment: (m: KeyMoment) => void
+  onJump: (tick: number) => void
+  onBookmark: (item: {
+    tick: number
+    timeSec: number
+    roundNum?: number
+    tag: BookmarkTag
+    label: string
+    playerName?: string
+  }) => void
+}) {
+  const { t, tf } = useT()
+
+  const specialTagLabel = (tag: SpecialKillTag): string => {
+    switch (tag) {
+      case 'noScope':
+        return t('detail.hud.noscope')
+      case 'attackerBlind':
+        return t('detail.hud.attackerBlind')
+      case 'throughSmoke':
+        return t('detail.hud.smoke')
+      case 'penetrated':
+        return t('detail.hud.wallbang')
+    }
+  }
+
+  return (
+    <Panel
+      className="detail-moments-panel"
+      hd={
+        <div className="detail-moments-hd">
+          <div className="flex" style={{ alignItems: 'center', gap: 8 }}>
+            <IcSpark size={13} />
+            <span>{t('detail.momentsTitle')}</span>
+            <Tag tone="ghost">{moments.length}</Tag>
+          </div>
+          <span className="muted detail-moments-hint">{t('detail.momentsHint')}</span>
+        </div>
+      }
+    >
+      <div className="detail-moments-grid">
+        {moments.map((m) => {
+          const isSelected = selectedRound === m.roundNum
+          const sideTone = m.team === 'T' ? 't' : m.team === 'CT' ? 'ct' : 'accent'
+
+          let badge = ''
+          let headline = ''
+          let sub = ''
+          let bmTag: BookmarkTag = 'highlight'
+
+          if (m.kind === 'multikill') {
+            badge = (m.killCount ?? 3) >= 5 ? 'ACE' : `${m.killCount}K`
+            headline = m.playerName ?? '—'
+            const parts: string[] = []
+            if (m.weapon) parts.push(displayWeapon(m.weapon))
+            if ((m.headshots ?? 0) > 0) parts.push(tf('detail.momentMultiKillHs', { n: m.headshots ?? 0 }))
+            sub = parts.join(' · ')
+            bmTag = 'highlight'
+          } else if (m.kind === 'econ-upset') {
+            badge = m.buyType === 'eco' ? t('detail.momentEconEco') : t('detail.momentEconForce')
+            headline = m.team === 'T' ? t('detail.teamTName') : t('detail.teamCTName')
+            sub = `$${(m.winnerSpent ?? 0).toLocaleString()} vs $${(m.loserSpent ?? 0).toLocaleString()}`
+            bmTag = 'tactic'
+          } else if (m.kind === 'special-kill') {
+            badge = (m.specialTags ?? []).map(specialTagLabel).join(' + ')
+            headline = m.playerName ?? '—'
+            sub = m.weapon ? displayWeapon(m.weapon) : fmtTick(m.tick, tickRate)
+            bmTag = 'highlight'
+          } else {
+            badge = t('detail.momentVoicePeakBadge')
+            headline = tf('detail.momentVoicePeakDesc', { n: m.voiceCount ?? 0 })
+            sub = fmtTick(m.tick, tickRate)
+            bmTag = 'voice'
+          }
+
+          const bookmarkLabel = sub ? `${badge} · ${headline} (${sub})` : `${badge} · ${headline}`
+
+          return (
+            <div
+              key={m.key}
+              className={`detail-moment-card tone-${sideTone}${isSelected ? ' active' : ''}`}
+            >
+              <button
+                type="button"
+                className="detail-moment-main"
+                aria-pressed={isSelected}
+                title={tf('detail.momentSelectRoundTip', { r: m.roundNum })}
+                onClick={() => onSelectMoment(m)}
+              >
+                <span className="detail-moment-top">
+                  <span className={`detail-moment-badge tone-${sideTone}`}>{badge}</span>
+                  <span className="detail-moment-round">R{m.roundNum}</span>
+                </span>
+                <span className="detail-moment-title" title={headline}>
+                  {headline}
+                </span>
+                {sub && (
+                  <span className="detail-moment-sub" title={sub}>
+                    {sub}
+                  </span>
+                )}
+              </button>
+              <div className="detail-moment-actions">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={t('bookmarks.addTip')}
+                  aria-label={`${t('bookmarks.addTip')} · ${bookmarkLabel}`}
+                  onClick={() =>
+                    onBookmark({
+                      tick: m.tick,
+                      timeSec: m.tick / tickRate,
+                      roundNum: m.roundNum,
+                      tag: bmTag,
+                      label: bookmarkLabel,
+                      playerName: m.playerName
+                    })
+                  }
+                >
+                  <IcBookmark size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn jump"
+                  title={m.kind === 'multikill' || m.kind === 'special-kill' ? t('transcript.jumpKill') : t('transcript.jump')}
+                  aria-label={`${t('transcript.jump')} · R${m.roundNum} ${bookmarkLabel}`}
+                  onClick={() => onJump(m.jumpTick)}
+                >
+                  <IcJump size={12} />
+                </button>
+              </div>
+            </div>
+          )
+        })}
       </div>
     </Panel>
   )

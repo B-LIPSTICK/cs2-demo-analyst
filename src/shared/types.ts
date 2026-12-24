@@ -3,6 +3,7 @@
  * IPC 契约与数据模型以本文件为准。
  */
 
+import type { ReplayData } from './replay'
 import type { BackdropMode, BackdropState, WallpaperPickResult } from './appearance'
 
 // ─── 资料库 ────────────────────────────────────────────────────────────────
@@ -611,6 +612,7 @@ export interface Api {
     removeChat: (id: string) => Promise<void>
   }
   live: {
+    replay: (demoId: string) => Promise<ReplayData>
     getStatus: () => Promise<LiveStatus>
     connect: () => Promise<LiveStatus>
     sendCommand: (cmd: string) => Promise<boolean>

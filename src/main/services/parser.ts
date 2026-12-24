@@ -20,6 +20,7 @@ import {
   ParserConfiguration,
   StringTableType
 } from '@deademx/cs2'
+import type { DemoLike } from '@deademx/cs2'
 import type {
   BuyType,
   ChatChannel,
@@ -274,10 +275,18 @@ function normalizeTeamName(name: string): string | undefined {
 
 // ─── 主入口 ─────────────────────────────────────────────────────────────────
 
+/** Optional replay sink: only attached inside the dedicated replay worker. */
+export interface ReplayObserver {
+  packet: (tick: number, demo: DemoLike, tickRate: number) => void
+  voice: (tick: number, slot: number, xuid: string) => void
+  event?: (name: string, ev: Record<string, unknown>, tick: number, demo: DemoLike) => void
+}
+
 export async function parseDemo(
   filePath: string,
   onProgress?: (p: ParseProgress) => void,
-  onPhase?: (phase: string) => void
+  onPhase?: (phase: string) => void,
+  replay?: ReplayObserver
 ): Promise<ParseResult> {
   onPhase?.('parse')
   const stream = createReadStream(filePath, { highWaterMark: 512 * 1024 })
@@ -306,7 +315,14 @@ export async function parseDemo(
         MessagePacketType.GE_SOURCE1_LEGACY_GAME_EVENT,
         MessagePacketType.USER_MESSAGE_SAY_TEXT_2
       ],
-      entityClasses: ['CCSPlayerController', 'CCSTeam', 'CCSGameRulesProxy', 'CCSPlayerPawn']
+      entityClasses: replay
+        ? [
+            'CCSPlayerController', 'CCSTeam', 'CCSGameRulesProxy', 'CCSPlayerPawn',
+            'CPlantedC4', 'CC4', 'CInferno',
+            'CHEGrenadeProjectile', 'CSmokeGrenadeProjectile',
+            'CFlashbangProjectile', 'CMolotovProjectile', 'CDecoyProjectile'
+          ]
+        : ['CCSPlayerController', 'CCSTeam', 'CCSGameRulesProxy', 'CCSPlayerPawn']
     })
   )
 
@@ -548,6 +564,7 @@ export async function parseDemo(
     if (!descriptor) return
     const name = descriptor.name ?? ''
     const ev = zipEvent(descriptor, keys)
+    replay?.event?.(name, ev, tick, parser.getDemo())
 
     switch (name) {
       case 'round_prestart': {
@@ -833,6 +850,7 @@ export async function parseDemo(
   parser.registerPostInterceptor(InterceptorStage.DEMO_PACKET, async (demoPacket) => {
     if (demoPacket.getIsInitial()) return
     const tick = demoPacket.tick
+    replay?.packet(tick, parser.getDemo(), demoTickRate)
     if (tick < firstTick) firstTick = tick
     if (tick > lastTick) lastTick = tick
     if (!roundsStarted && firstTick !== Infinity) {
@@ -1061,6 +1079,7 @@ export async function parseDemo(
             if (ent > 0) {
               const voiceSlot = ent - 1
               const xuidStr = d.xuid != null ? String(d.xuid) : ''
+              replay?.voice(tick, voiceSlot, xuidStr)
               if (xuidStr && !slotBySteamId.has(xuidStr)) {
                 slotBySteamId.set(xuidStr, voiceSlot)
               }

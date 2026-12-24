@@ -222,7 +222,7 @@ export default function App() {
       <I18nProvider lang={settings.language} onLangChange={onLangChange}>
         <ToastProvider>
           <div className="app">
-            <LiquidBackdrop backdrop={backdrop} />
+            <LiquidBackdrop backdrop={backdrop} cs2Running={live.cs2Running} />
             <GlassOptics />
             {update && <UpdateDialog info={update} onClose={() => setUpdate(null)} />}
             {onboardingOpen && (

@@ -9,7 +9,7 @@
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2B-blue?logo=windows)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases)
 [![Stable](https://img.shields.io/badge/stable-v1.0.7-007aff)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/latest)
-[![Beta](https://img.shields.io/badge/beta-v1.1.0--beta.1-cc7400)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/tag/v1.1.0-beta.1)
+[![Beta](https://img.shields.io/badge/beta-v1.1.0--beta.2-cc7400)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/tag/v1.1.0-beta.2)
 [![Electron](https://img.shields.io/badge/Electron-43.4-47848F?logo=electron)](https://www.electronjs.org/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react)](https://react.dev/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -26,14 +26,14 @@
 
 ### Download & Run
 
-For everyday use, download the [latest stable release](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/latest). To try the new library, bookmarks and offline reports, download [v1.1.0 Beta 1](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/tag/v1.1.0-beta.1) manually. In-app updates only check for stable releases.
+For everyday use, download the [latest stable release](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/latest). To try the 2D tactical replay (utility, C4, synced voice), dynamic backdrops and detail navigation, download [v1.1.0 Beta 2](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/tag/v1.1.0-beta.2) manually. In-app updates only check for stable releases.
 
 | Windows x64 beta | Getting started |
 | --- | --- |
-| [Portable ZIP](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.1/CS2-Demo-Analyst-1.1.0-beta.1-win64-portable.zip) | Extract the entire archive into a new folder and run `CS2 Demo Analyst.exe`. |
-| [Installer EXE](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.1/CS2-Demo-Analyst-1.1.0-beta.1-setup.exe) | Follow the installer. You only need one of the two downloads. |
+| [Portable ZIP](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.2/CS2-Demo-Analyst-1.1.0-beta.2-win64-portable.zip) | Extract the entire archive into a new folder and run `CS2 Demo Analyst.exe`. |
+| [Installer EXE](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.2/CS2-Demo-Analyst-1.1.0-beta.2-setup.exe) | Follow the installer. You only need one of the two downloads. |
 
-**Before testing**, close the app and back up `%APPDATA%\CS2 Demo Analyst`. Both versions use this directory. You may need to re-enter API keys after rolling back. The beta is unsigned. Verify your download against [SHA256SUMS.txt](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.1/SHA256SUMS.txt).
+**Before testing**, close the app and back up `%APPDATA%\CS2 Demo Analyst`. Both versions use this directory. You may need to re-enter API keys after rolling back. The beta is unsigned. Verify your download against [SHA256SUMS.txt](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.2/SHA256SUMS.txt).
 
 > **Prerequisite**: demos downloaded from Valve official matchmaking contain no voice data, so no tool can show who is speaking in them — the data simply is not in the file. Voice data ships with demos from third-party platforms such as FACEIT, 5E, and Wanmei.
 

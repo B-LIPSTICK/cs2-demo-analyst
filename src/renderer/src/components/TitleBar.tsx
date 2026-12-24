@@ -62,7 +62,7 @@ export function TitleBar({
         >
           <IcGithub size={15} />
         </button>
-        {backdrop && <BackdropPicker backdrop={backdrop} />}
+        {backdrop && <BackdropPicker backdrop={backdrop} cs2Running={status.cs2Running} />}
         <button
           className="theme-btn"
           onClick={onToggleTheme}

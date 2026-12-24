@@ -9,7 +9,7 @@
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2B-blue?logo=windows)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases)
 [![稳定版](https://img.shields.io/badge/stable-v1.0.7-007aff)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/latest)
-[![Beta](https://img.shields.io/badge/beta-v1.1.0--beta.1-cc7400)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/tag/v1.1.0-beta.1)
+[![Beta](https://img.shields.io/badge/beta-v1.1.0--beta.2-cc7400)](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/tag/v1.1.0-beta.2)
 [![Electron](https://img.shields.io/badge/Electron-43.4-47848F?logo=electron)](https://www.electronjs.org/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react)](https://react.dev/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -26,14 +26,14 @@
 
 ### 下载与运行
 
-日常使用请下载[最新稳定版](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/latest)。想试用玻璃录像库、书签和离线报告，可以手动下载 [v1.1.0 Beta 1](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/tag/v1.1.0-beta.1)。应用内更新只检查正式版。
+日常使用请下载[最新稳定版](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/latest)。想试用二维战术复盘（含道具/C4/同步原声）、动态背景和详情页切场，可以手动下载 [v1.1.0 Beta 2](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/tag/v1.1.0-beta.2)。应用内更新只检查正式版。
 
 | Windows x64 测试版 | 使用方式 |
 | --- | --- |
-| [便携包 ZIP](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.1/CS2-Demo-Analyst-1.1.0-beta.1-win64-portable.zip) | 完整解压到新目录，运行 `CS2 Demo Analyst.exe`。 |
-| [安装程序 EXE](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.1/CS2-Demo-Analyst-1.1.0-beta.1-setup.exe) | 按向导安装。和便携包二选一。 |
+| [便携包 ZIP](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.2/CS2-Demo-Analyst-1.1.0-beta.2-win64-portable.zip) | 完整解压到新目录，运行 `CS2 Demo Analyst.exe`。 |
+| [安装程序 EXE](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.2/CS2-Demo-Analyst-1.1.0-beta.2-setup.exe) | 按向导安装。和便携包二选一。 |
 
-**试用前**请退出应用并备份 `%APPDATA%\CS2 Demo Analyst`。两个版本共用这个目录，回退时可能需要重新填写 API 密钥。测试版未做代码签名，下载后可对照 [SHA256SUMS.txt](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.1/SHA256SUMS.txt) 校验。
+**试用前**请退出应用并备份 `%APPDATA%\CS2 Demo Analyst`。两个版本共用这个目录，回退时可能需要重新填写 API 密钥。测试版未做代码签名，下载后可对照 [SHA256SUMS.txt](https://github.com/B-LIPSTICK/cs2-demo-analyst/releases/download/v1.1.0-beta.2/SHA256SUMS.txt) 校验。
 
 > **前提**：Valve 官方匹配下载的 demo 不带语音数据，这类文件无法显示说话者——数据不在文件里。带语音的是 FACEIT、5E、完美世界等第三方平台的 demo。
 

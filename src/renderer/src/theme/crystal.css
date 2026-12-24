@@ -325,24 +325,372 @@
 .glass-range input:focus-visible { outline: 2px solid var(--accent); border-radius: 15px; }
 
 /* Picture backdrops carry the lighting. Keep the glass edges thin and neutral. */
-:root:is([data-backdrop='duet'],[data-backdrop='prism'],[data-backdrop='nuke'],[data-backdrop='office']) {
+:root:is([data-backdrop='duet'],[data-backdrop='prism'],[data-backdrop='nuke'],[data-backdrop='office'],[data-backdrop='dynamic']) {
   --glass-lip: inset 0 1px 0 rgb(255 255 255 / 38%), inset 0 0 0 1px rgb(255 255 255 / 13%),
     inset 0 -1px 2px rgb(255 255 255 / 9%), 0 1px 3px rgb(0 0 0 / 9%), 0 8px 22px -10px rgb(0 0 0 / 28%);
   --glass-glint: linear-gradient(146deg, rgb(255 255 255 / 10%), transparent 32%, transparent 75%, rgb(255 255 255 / 5%));
 }
-:root:is([data-backdrop='duet'],[data-backdrop='prism'],[data-backdrop='nuke'],[data-backdrop='office']) .lg-backdrop::after {
+:root:is([data-backdrop='duet'],[data-backdrop='prism'],[data-backdrop='nuke'],[data-backdrop='office'],[data-backdrop='dynamic']) .lg-backdrop::after {
   content: '';
   position: absolute;
   inset: 0;
   background: linear-gradient(to bottom, rgb(0 0 0 / 26%), transparent 16%, transparent 35%, rgb(0 0 0 / 29%));
+  pointer-events: none;
 }
 :root[data-backdrop='duet'] .lg-wallpaper { object-position: 58% 18%; }
 :root[data-backdrop='duet'] .lg-backdrop::after {
   background: linear-gradient(to bottom, rgb(0 0 0 / 25%), transparent 16%, transparent 48%, rgb(0 0 0 / 13%));
 }
-:root[data-theme='light']:is([data-backdrop='duet'],[data-backdrop='prism'],[data-backdrop='nuke'],[data-backdrop='office']) {
+:root[data-theme='light']:is([data-backdrop='duet'],[data-backdrop='prism'],[data-backdrop='nuke'],[data-backdrop='office'],[data-backdrop='dynamic']) {
   --studio-paper: rgb(255 255 255 / calc(.94 - .48 * var(--glass-clarity)));
   --studio-bar: rgb(255 255 255 / calc(.87 - .52 * var(--glass-clarity)));
+}
+
+/* ─── 动态背景轻浮层与两层图库弹窗 ─────────────────────────────────────────── */
+.backdrop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 2px 3px 0;
+}
+.backdrop-head h2 {
+  margin: 0 0 0 6px;
+}
+.backdrop-tabs {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--studio-tint);
+  box-shadow: inset 0 0 0 1px var(--studio-rim);
+}
+.backdrop-picker .backdrop-tabs button {
+  min-height: 26px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--studio-ink-2);
+  font-size: 12px;
+  font-weight: 560;
+  line-height: 1;
+}
+.backdrop-picker .backdrop-tabs button[aria-selected='true'] {
+  background: var(--studio-active);
+  color: var(--studio-ink);
+  box-shadow: var(--key-shadow);
+}
+
+.dynamic-picker-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 12px 3px 10px;
+}
+.dynamic-picker-body .wallpaper-gallery-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+  margin: 0;
+}
+.backdrop-picker .wallpaper-tile-compact {
+  height: 58px;
+  padding: 6px 8px;
+  border-radius: 12px;
+  font-size: 12px;
+}
+.backdrop-picker .wallpaper-tile-compact svg {
+  width: 18px;
+  height: 18px;
+  right: 6px;
+  top: 6px;
+  padding: 3px;
+}
+.dynamic-style-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.dynamic-style-pills {
+  flex: 1;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding: 2px;
+  border-radius: 11px;
+  background: var(--studio-tint);
+  box-shadow: inset 0 0 0 1px var(--studio-rim);
+}
+.backdrop-picker .dynamic-style-pills button {
+  min-height: 26px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--studio-ink-2);
+  font-size: 12px;
+  font-weight: 540;
+}
+.backdrop-picker .dynamic-style-pills button[aria-pressed='true'] {
+  background: var(--studio-active);
+  color: var(--studio-ink);
+  box-shadow: var(--key-shadow);
+}
+.backdrop-picker .dynamic-play-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border: 0;
+  border-radius: 50%;
+  background: var(--studio-tint);
+  box-shadow: inset 0 0 0 1px var(--studio-rim);
+  color: var(--studio-ink);
+}
+.backdrop-picker .dynamic-all-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--studio-tint);
+  box-shadow: inset 0 0 0 1px var(--studio-rim);
+  color: var(--studio-ink);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+/* 第二层：居中液态玻璃图库弹窗 */
+.dynamic-gallery-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  padding: 28px;
+  background: rgb(0 0 0 / 44%);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  transition: opacity 180ms ease, background-color 180ms ease, backdrop-filter 180ms ease;
+}
+.dynamic-gallery-overlay.is-peeking {
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.dynamic-gallery-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(860px, calc(100vw - 48px));
+  max-height: calc(100vh - 68px);
+  overflow: hidden;
+  border-radius: 26px;
+  color: var(--text-0);
+  background: rgb(18 19 23 / 86%);
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  backdrop-filter: blur(24px) saturate(140%);
+  box-shadow: var(--glass-lip), 0 28px 68px -24px rgb(0 0 0 / 72%);
+  transition: opacity 180ms ease, transform 180ms ease;
+}
+:root[data-theme='light'] .dynamic-gallery-modal {
+  background: rgb(250 251 253 / 88%);
+}
+.dynamic-gallery-overlay.is-peeking .dynamic-gallery-modal {
+  opacity: 0.06;
+  transform: scale(0.985);
+}
+.dynamic-gallery-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 20px 22px 12px;
+}
+.dynamic-gallery-head h2 {
+  margin: 0;
+  font: 660 20px/1.2 var(--font-display);
+  letter-spacing: -0.02em;
+}
+.dynamic-gallery-sub {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.dynamic-gallery-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.dynamic-peek-btn,
+.dynamic-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--studio-tint);
+  box-shadow: inset 0 0 0 1px var(--studio-rim);
+  color: var(--text-0);
+  font-size: 12.5px;
+  font-weight: 560;
+  cursor: pointer;
+}
+.dynamic-peek-btn {
+  padding: 0 13px;
+}
+.dynamic-close-btn {
+  width: 34px;
+  padding: 0;
+}
+.dynamic-peek-btn:hover,
+.dynamic-close-btn:hover {
+  background: var(--studio-hover);
+}
+.dynamic-gallery-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 22px 14px;
+  border-bottom: 1px solid var(--studio-rim);
+}
+.dynamic-cat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--studio-tint);
+  color: var(--text-1);
+  font-size: 12.5px;
+  font-weight: 540;
+  cursor: pointer;
+}
+.dynamic-cat-chip span {
+  font-size: 11px;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+.dynamic-cat-chip:hover {
+  background: var(--studio-hover);
+  color: var(--text-0);
+}
+.dynamic-cat-chip[aria-pressed='true'] {
+  background: var(--text-0);
+  color: var(--bg-0);
+  font-weight: 620;
+}
+.dynamic-gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  padding: 16px 22px;
+  overflow-y: auto;
+}
+.dynamic-gallery-tile {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  aspect-ratio: 16 / 10;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 14px;
+  background: #1a1c22;
+  color: #fff;
+  cursor: pointer;
+  isolation: isolate;
+  text-align: left;
+}
+.dynamic-gallery-tile img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  z-index: -2;
+  transition: transform 280ms var(--ease-out);
+}
+.dynamic-gallery-tile::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: linear-gradient(transparent 36%, rgb(0 0 0 / 74%));
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 16%);
+  border-radius: inherit;
+}
+.dynamic-gallery-tile:hover img {
+  transform: scale(1.045);
+}
+.dynamic-gallery-tile[aria-pressed='true'] {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+.dynamic-tile-meta {
+  display: flex;
+  flex-direction: column;
+  padding: 9px 10px;
+  text-shadow: 0 1px 4px rgb(0 0 0 / 72%);
+}
+.dynamic-tile-meta strong {
+  font-size: 13px;
+  font-weight: 620;
+  line-height: 1.2;
+}
+.dynamic-tile-meta small {
+  font-size: 11px;
+  color: rgb(255 255 255 / 80%);
+  line-height: 1.3;
+}
+.dynamic-tile-check {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #fff;
+  color: #11151d;
+  box-shadow: 0 2px 6px rgb(0 0 0 / 35%);
+}
+.dynamic-gallery-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 22px 15px;
+  border-top: 1px solid var(--studio-rim);
+  font-size: 12px;
+  color: var(--text-2);
+}
+.dynamic-gallery-credit {
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 900px) {
+  .dynamic-gallery-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .dynamic-gallery-modal {
+    background: var(--backdrop-picker-fill);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
 }
 /* Only an empty library gets a compact import prompt. Filters never move the workspace. */
 :root[data-backdrop='duet'] .library-page[data-library-empty='true'] > .empty {

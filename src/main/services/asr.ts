@@ -326,16 +326,16 @@ export async function sliceVoiceWav(
   } catch {
     return null
   }
-  // 文件名形如 <demo>_<name>_<steamid>.wav 或 <steamid>.wav；优先按 steamId 精确匹配
-  const wav = files.find((f) => {
-    if (!f.toLowerCase().endsWith('.wav')) return false
-    if (steamId) {
-      if (f === `${steamId}.wav` || f.endsWith(`_${steamId}.wav`)) return true
-    }
-    // 中文/特殊字符玩家名可能被文件名转义，fallback：名字前缀匹配
-    if (playerName && f.includes(playerName)) return true
-    return false
+  const tracks = files.filter(f => /[.]wav$/i.test(f) && !/[.]compact[.]wav$/i.test(f))
+  const useId = steamId && steamId !== '0'
+  const exact = useId ? tracks.find(f => f === steamId + '.wav' || f.endsWith('_' + steamId + '.wav')) : undefined
+  const names = !playerName ? [] : tracks.filter(f => {
+    const stem = f.slice(0, -4)
+    const plain = stem.replace(/_[0-9]{17}$/, '')
+    if (useId && plain !== stem) return false
+    return plain === playerName || plain.endsWith('_' + playerName)
   })
+  const wav = exact ?? (names.length === 1 ? names[0] : undefined)
   if (!wav) return null
   const full = join(dir, wav)
 
@@ -502,6 +502,23 @@ export async function extractVoice(
   events: AsrEvents,
   signal?: AbortSignal
 ): Promise<WavItem[]> {
+  // Replay, split and ASR share one split-full folder. Never inspect a partial extraction.
+  const id = detail.meta.id
+  while (voiceWriters.has(id)) {
+    await voiceWriters.get(id)!.catch(() => undefined)
+  }
+  signal?.throwIfAborted()
+  const work = extractTracks(detail, events, signal)
+  voiceWriters.set(id, work)
+  try { return await work } finally { voiceWriters.delete(id) }
+}
+const voiceWriters = new Map<string, Promise<WavItem[]>>()
+
+async function extractTracks(
+  detail: DemoDetail,
+  events: AsrEvents,
+  signal?: AbortSignal
+): Promise<WavItem[]> {
   const demo = detail.meta
   const outDir = voicesDir(demo.id)
   await fs.mkdir(outDir, { recursive: true })
@@ -515,7 +532,7 @@ export async function extractVoice(
   }
   let cachedFiles: string[] = []
   try {
-    cachedFiles = (await fs.readdir(outDir)).filter((f) => f.toLowerCase().endsWith('.wav'))
+    cachedFiles = (await fs.readdir(outDir)).filter(f => /[.]wav$/i.test(f) && !/[.]compact[.]wav$/i.test(f))
   } catch {
     cachedFiles = []
   }
@@ -572,7 +589,7 @@ export async function extractVoice(
     // csgove 有几种「成功但没产出」的失败模式（旧版解析新 demo 会在 sendtables2 里
     // 越界 panic，进程仍以 0 退出、输出目录为空）。这里必须区分「没语音」与「工具没跑通」，
     // 否则用户会被误导成「这个 demo 本身不含语音」。
-    const produced = (await fs.readdir(outDir)).filter((f) => f.toLowerCase().endsWith('.wav'))
+    const produced = (await fs.readdir(outDir)).filter(f => /[.]wav$/i.test(f) && !/[.]compact[.]wav$/i.test(f))
     if (produced.length === 0) {
       const detail = logTail()
       throw new Error(
@@ -587,7 +604,7 @@ export async function extractVoice(
   }
 
   // 输出: 每玩家一个 WAV；命名形如 <demo>_<name>_<steamid>.wav 或 <steamid>.wav
-  const files = (await fs.readdir(outDir)).filter((f) => f.toLowerCase().endsWith('.wav'))
+  const files = (await fs.readdir(outDir)).filter(f => /[.]wav$/i.test(f) && !/[.]compact[.]wav$/i.test(f))
   const items: WavItem[] = []
   for (const f of files) {
     const full = join(outDir, f)

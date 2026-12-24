@@ -24,7 +24,14 @@ import {
 } from '@/components/ui'
 import { useT, type Lang } from '@/i18n'
 import { formatMapName } from '@/utils/format'
-import { inferMap, mapId, MAPS, type MapId } from '@shared/maps'
+import {
+  filterAndSortDemos,
+  matchesRootFilter,
+  reconcileRootFilter,
+  type LibraryFilterMode,
+  type LibrarySortMode
+} from '@/utils/demoDetail'
+import { inferMap, mapId, type MapId } from '@shared/maps'
 import type { DemoMeta } from '@shared/types'
 import { DemoDetailPage } from './DemoDetailPage'
 import { fmtDate } from '@/components/ui'
@@ -34,7 +41,7 @@ import {
 } from 'lucide-react'
 
 type LibraryView = 'list' | 'grid'
-type LibraryFilter = 'all' | 'voice' | 'starred'
+type LibraryFilter = LibraryFilterMode
 
 function savedView(): LibraryView {
   try {
@@ -98,10 +105,14 @@ export function formatRootLabel(rootPath: string, lang: Lang = 'zh'): {
   }
 }
 
-function LibraryPageInner({
-  onOpenDemo
+export function LibraryPage({
+  demoId,
+  onOpenDemo,
+  onGoTranscript
 }: {
+  demoId?: string
   onOpenDemo: (id: string) => void
+  onGoTranscript: (id: string) => void
 }) {
   const { t, tf, lang } = useT()
   const toast = useToast()
@@ -123,7 +134,7 @@ function LibraryPageInner({
       return ''
     }
   })
-  const [sortMode, setSortMode] = useState<'date' | 'added'>('date')
+  const [sortMode, setSortMode] = useState<LibrarySortMode>('date')
   const [rootOpen, setRootOpen] = useState(false)
   const [selectMode, setSelectMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
@@ -201,12 +212,15 @@ function LibraryPageInner({
       setDemos((ds) => ds.map((d) => (d.id === e.id ? e.meta : d)))
     })
     const offSettings = window.api.onEvent('settings:changed', (e) => {
+      if (!e.settings) return
       if (installPath.current !== e.settings.cs2.installPath) {
         installPath.current = e.settings.cs2.installPath
         setImageRevision((n) => n + 1)
       }
       const rs = e.settings.libraryRoots ?? []
       setRoots(rs)
+      // 删除当前选中的 root 时回退到「全部目录」，保持其他过滤/排序不变，防止列表为空与详情导航断链
+      setRootFilter((cur) => reconcileRootFilter(cur, rs))
     })
     return () => {
       off()
@@ -233,10 +247,7 @@ function LibraryPageInner({
       const rs = s.libraryRoots ?? []
       setRoots(rs)
       // 记住的目录已不存在 → 回到「全部目录」，而不是自动切到第一个目录
-      setRootFilter((cur) => {
-        if (cur && rs.includes(cur)) return cur
-        return ''
-      })
+      setRootFilter((cur) => reconcileRootFilter(cur, rs))
     }).catch(() => {})
   }, [])
 
@@ -370,8 +381,11 @@ function LibraryPageInner({
   const removeRootAt = async (r: string) => {
     try {
       await window.api.library.removeRoot(r)
-      setRoots((rs) => rs.filter((x) => x !== r))
-      if (rootFilter === r) setRootFilter('')
+      setRoots((rs) => {
+        const next = rs.filter((x) => x !== r)
+        setRootFilter((cur) => reconcileRootFilter(cur, next))
+        return next
+      })
       setRootOpen(false)
       load()
       toast.push(t('library.rootRemoved'))
@@ -401,37 +415,17 @@ function LibraryPageInner({
   const pendingCount = demos.filter((d) => d.status === 'pending' || d.status === 'error').length
   const parsingCount = demos.filter((d) => d.status === 'parsing').length
 
-  const filtered = useMemo(() => {
-    let list = demos
-    // 目录过滤（zip 容器条目按其容器路径归属；Windows 路径做斜杠与大小写归一化）
-    if (rootFilter) {
-      const rf = rootFilter.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
-      list = list.filter((d) => {
-        const p = d.path.replace(/\\/g, '/').toLowerCase()
-        const cp = d.containerPath ? d.containerPath.replace(/\\/g, '/').toLowerCase() : ''
-        return p.startsWith(rf) || cp.startsWith(rf)
-      })
-    }
-    if (filter === 'voice') list = list.filter((d) => d.hasVoice === true)
-    if (filter === 'starred') list = list.filter((d) => favIds.has(d.id))
-    // 排序：按日期（默认，新的在前）或按加入时间
-    list = [...list].sort((a, b) => {
-      const keyA = sortMode === 'date' ? (a.dateMs ?? a.mtimeMs ?? a.addedAt) : a.addedAt
-      const keyB = sortMode === 'date' ? (b.dateMs ?? b.mtimeMs ?? b.addedAt) : b.addedAt
-      return keyB - keyA
-    })
-    const q = query.trim().toLowerCase()
-    if (!q) return list
-    return list.filter((d) => {
-      const raw = d.mapName?.trim() || inferMap(d.fileName)
-      const id = mapId(raw)
-      return d.fileName.toLowerCase().includes(q) ||
-        raw?.toLowerCase().includes(q) ||
-        (id && (id.includes(q) || MAPS[id].some((alias) => alias.toLowerCase().includes(q)))) ||
-        d.teamT?.toLowerCase().includes(q) ||
-        d.teamCT?.toLowerCase().includes(q)
-    })
-  }, [demos, query, rootFilter, sortMode, filter, favIds])
+  const filtered = useMemo(
+    () =>
+      filterAndSortDemos(demos, {
+        query,
+        rootFilter,
+        sortMode,
+        filter,
+        favIds
+      }),
+    [demos, query, rootFilter, sortMode, filter, favIds]
+  )
 
   const onDragEnter = useCallback((e: ReactDragEvent<HTMLDivElement>) => {
     if (!e.dataTransfer?.types?.includes('Files')) return
@@ -488,6 +482,18 @@ function LibraryPageInner({
     },
     [load, t, tf, toast]
   )
+
+  if (demoId) {
+    return (
+      <DemoDetailPage
+        id={demoId}
+        orderedDemos={filtered}
+        onSelectDemo={onOpenDemo}
+        onBack={() => onOpenDemo('')}
+        onGoTranscript={() => onGoTranscript(demoId)}
+      />
+    )
+  }
 
   return (
     <div
@@ -606,12 +612,7 @@ function LibraryPageInner({
                     {/* 平台/自定义目录列表 */}
                     {roots.map((r) => {
                       const info = formatRootLabel(r, lang)
-                      const rf = r.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
-                      const count = demos.filter((d) => {
-                        const p = d.path.replace(/\\/g, '/').toLowerCase()
-                        const cp = d.containerPath ? d.containerPath.replace(/\\/g, '/').toLowerCase() : ''
-                        return p.startsWith(rf) || cp.startsWith(rf)
-                      }).length
+                      const count = demos.filter((d) => matchesRootFilter(d, r)).length
                       const isCur = rootFilter === r
                       return (
                         <div
@@ -809,9 +810,11 @@ function LibraryPageInner({
               selectMode={selectMode || selectedIds.size > 0}
               selected={selectedIds.has(d.id)}
               onOpen={() => {
-                // 打开详情前清空多选状态
+                // 打开详情前清空多选与浮层状态
                 setSelectMode(false)
                 setSelectedIds(new Set())
+                setRootOpen(false)
+                setRemoveModal(null)
                 onOpenDemo(d.id)
               }}
               onToggleSelect={() => toggleSelect(d.id)}
@@ -876,29 +879,6 @@ function LibraryPageInner({
         </div>
       )}
     </div>
-  )
-}
-
-export function LibraryPage({
-  demoId,
-  onOpenDemo,
-  onGoTranscript
-}: {
-  demoId?: string
-  onOpenDemo: (id: string) => void
-  onGoTranscript: (id: string) => void
-}) {
-  if (demoId) {
-    return (
-      <DemoDetailPage
-        id={demoId}
-        onBack={() => onOpenDemo('')}
-        onGoTranscript={() => onGoTranscript(demoId)}
-      />
-    )
-  }
-  return (
-    <LibraryPageInner onOpenDemo={onOpenDemo} />
   )
 }
 

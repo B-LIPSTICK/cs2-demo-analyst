@@ -1,3 +1,4 @@
+/// <reference types="electron-vite/node" />
 /**
  * 主进程入口：窗口、IPC 装配、冒烟模式。
  */
@@ -21,6 +22,8 @@ import { bookmarkStore } from './services/bookmarks'
 import { buildDiagnosticBundle, recordDiagnosticLog } from './services/diagnostics'
 import { createLibraryService } from './services/library'
 import { createMapPreviewReader } from './services/mapPreview'
+import { createReplayService, runReplayWorker } from './services/replay'
+import spawnReplay from './services/replayWorker?nodeWorker'
 import { isSecretEncryptionActive } from './services/secretStore'
 import { getSettings, updateSettings } from './services/settings'
 
@@ -60,6 +63,7 @@ const live = new LiveService({
     mainWindow?.webContents.send('live:console', { channel, text })
 })
 const mapPreviews = createMapPreviewReader(() => live.locateInstall())
+const replays = createReplayService(library, () => live.locateInstall(), job => runReplayWorker(spawnReplay, job))
 
 // 仅提供本机客户端内置预览，参数不接受路径，也不重定向到网络。
 async function serveMapPreview(request: Request): Promise<Response> {
@@ -326,6 +330,7 @@ function registerIpc(): void {
   ipcMain.handle('ai:removeChat', (_e, id: string) => ai.removeChat(id))
 
   // 实况 / 注入
+  ipcMain.handle('live:replay', (_e, id: string) => replays.replay(id))
   ipcMain.handle('live:getStatus', () => live.getStatus())
   ipcMain.handle('live:connect', () => live.connect())
   ipcMain.handle('live:sendCommand', (_e, cmd: string) => live.sendCommand(cmd))

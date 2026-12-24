@@ -75,6 +75,7 @@ const api: ApiWithEvents = {
     removeChat: (id: string) => ipcRenderer.invoke('ai:removeChat', id)
   },
   live: {
+    replay: (demoId: string) => ipcRenderer.invoke('live:replay', demoId),
     getStatus: () => ipcRenderer.invoke('live:getStatus'),
     connect: () => ipcRenderer.invoke('live:connect'),
     sendCommand: (cmd: string) => ipcRenderer.invoke('live:sendCommand', cmd),

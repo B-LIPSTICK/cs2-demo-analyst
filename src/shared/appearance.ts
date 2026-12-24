@@ -1,7 +1,8 @@
 export const SOLID_BACKDROP = 'solid' as const
+export const DYNAMIC_BACKDROP = 'dynamic' as const
 export const WALLPAPER_MODES = ['duet', 'prism', 'nuke', 'office'] as const
 export type WallpaperMode = (typeof WALLPAPER_MODES)[number]
-export type BackdropMode = 'system' | typeof SOLID_BACKDROP | 'custom' | WallpaperMode
+export type BackdropMode = 'system' | typeof SOLID_BACKDROP | typeof DYNAMIC_BACKDROP | 'custom' | WallpaperMode
 
 export interface BackdropState {
   mode: BackdropMode
@@ -18,7 +19,7 @@ export function isWallpaperMode(value: unknown): value is WallpaperMode {
 }
 
 export function isBackdropMode(value: unknown): value is BackdropMode {
-  return value === 'system' || value === SOLID_BACKDROP || value === 'custom' || isWallpaperMode(value)
+  return value === 'system' || value === SOLID_BACKDROP || value === DYNAMIC_BACKDROP || value === 'custom' || isWallpaperMode(value)
 }
 
 export function normalizeBackdropMode(value: unknown): BackdropMode {
